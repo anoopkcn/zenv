@@ -211,5 +211,8 @@ fixes changed nothing else on its 72 steps.
 - **L11 (Q2 decided):** pip installs pass `--no-build-isolation` everywhere: installerArgv, and
   add's pip path.
 
-Still open: H4's zig-toml fix (Q3), and all M and L items not listed above (M2-M11, L4-L10,
-L12-L14).
+Still open: H4's zig-toml fix (Q3), and all M and L items not listed above (M2-M5, M7-M11, L4-L10, L12-L14).
+
+## Resolution of M6 (2026-11-30)
+
+- **M6:** selectPython warns when the fallback interpreter (`fallback_python`, else the pinned Python) is missing or not executable, and then goes on to the system Python as before. Checked in a scratch HOME: a missing `fallback_python` warns and the system python3 is selected.

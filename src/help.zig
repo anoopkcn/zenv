@@ -359,6 +359,8 @@ const notes =
     \\  2. Path explicitly specified by the 'fallback_python' key in zenv.json.
     \\  3. zenv-pinned Python (set via 'zenv python pin <version>').
     \\  4. System Python.
+    \\  When the Python of step 2 or 3 is missing or not executable, setup warns and
+    \\  goes on to the system Python.
     \\  Use 'zenv setup <name> --python' to use only the pinned version.
     \\  When pyproject.toml sets requires-python (as the dependency_file, or with
     \\  --editable), setup stops if the selected Python does not satisfy it.

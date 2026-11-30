@@ -1079,9 +1079,14 @@ fn modulePackages(c: Ctx, env: *const Map) ![]const Package {
 // Interpreter and venv
 // ---------------------------------------------------------------------------
 
+/// The interpreter selectPython tries after the modules' Python, and what
+/// named it, for messages.
+const Fallback = struct { path: []const u8, named_by: []const u8 };
+
 /// The fallback interpreter: the zenv-pinned Python with --python (required),
 /// else `fallback_python` from zenv.json, else the pinned Python, else none.
-fn fallbackPython(c: Ctx, cfg: *const config.Env, flags: Flags) !?[]const u8 {
+fn fallbackPython(c: Ctx, cfg: *const config.Env, flags: Flags) !?Fallback {
+    const pinned_python = "the pinned Python";
     const join = Io.Dir.path.join;
     if (flags.use_default_python) {
         const pinned = python.pinnedPath(c) catch |err| {
@@ -1102,14 +1107,20 @@ fn fallbackPython(c: Ctx, cfg: *const config.Env, flags: Flags) !?[]const u8 {
         };
         const py = try join(c.arena, &.{ pinned, "bin", "python3" });
         info(c, "Using default Python from ZENV_DIR/default-python: {s}", .{py});
-        return py;
+        return .{ .path = py, .named_by = pinned_python };
     }
-    if (cfg.fallback_python) |py| return py;
+    if (cfg.fallback_python) |py| return .{
+        .path = py,
+        .named_by = "'fallback_python' in zenv.json",
+    };
     const pinned = python.pinnedPath(c) catch |err| {
         warn(c, "Failed to get default Python path: {t}", .{err});
         return null;
+    } orelse return null;
+    return .{
+        .path = try join(c.arena, &.{ pinned, "bin", "python3" }),
+        .named_by = pinned_python,
     };
-    return if (pinned) |p| try join(c.arena, &.{ p, "bin", "python3" }) else null;
 }
 
 const Chosen = struct {
@@ -1198,14 +1209,14 @@ fn imagePackages(c: Ctx, box: *const Box, env: *const Map, image_python: []const
 fn selectPython(
     c: Ctx,
     env: *const Map,
-    fallback: ?[]const u8,
+    fallback: ?Fallback,
     use_default: bool,
     module_python: ?[]const u8,
 ) !Chosen {
     const path = env.get("PATH");
     if (use_default) {
         // fallbackPython always returns the pinned Python with --python.
-        if (try findExecutable(c, fallback.?, path)) |p| return .{
+        if (try findExecutable(c, fallback.?.path, path)) |p| return .{
             .path = p,
             .description = "default configured Python (from --python flag)",
             .source = .pinned,
@@ -1213,7 +1224,7 @@ fn selectPython(
         return fail(
             c,
             "Default Python ({s}) not found or invalid, but --python flag was specified.",
-            .{fallback.?},
+            .{fallback.?.path},
         );
     }
     if (module_python) |p| return .{
@@ -1222,11 +1233,17 @@ fn selectPython(
         .source = .module,
     };
     if (fallback) |f| {
-        if (try findExecutable(c, f, path)) |p| return .{
+        if (try findExecutable(c, f.path, path)) |p| return .{
             .path = p,
             .description = "fallback Python",
             .source = .fallback,
         };
+        // Not an error: a system Python may still do, and requires-python is checked later.
+        warn(
+            c,
+            "The fallback Python, {s} ({s}), was not found or is not executable. Looking for a system Python instead.",
+            .{ f.path, f.named_by },
+        );
     }
     if (try findExecutable(c, "python3", path)) |p| return .{
         .path = p,
