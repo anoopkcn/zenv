@@ -59,7 +59,8 @@ pub const LoadResult = union(enum) {
 /// type, required-ness, and the environment whitelist — is described exactly
 /// here and nowhere else. A passing result therefore guarantees the config also
 /// builds, which is the whole point of unifying the two former encodings.
-pub fn loadConfig(allocator: Allocator, content: []const u8) !LoadResult {
+/// `home` is the HOME that `${HOME}` in a value stands for (see `expandHome`).
+pub fn loadConfig(allocator: Allocator, content: []const u8, home: ?[]const u8) !LoadResult {
     var errors: ErrorList = .empty;
     errdefer freeErrors(allocator, &errors);
 
@@ -104,6 +105,17 @@ pub fn loadConfig(allocator: Allocator, content: []const u8) !LoadResult {
         );
         return .{ .errors = errors };
     }
+
+    // Before the walk, so every field is built from the expanded value.
+    var field_path: std.ArrayList(u8) = .empty;
+    try expandHome(
+        parsed.arena.allocator(),
+        allocator,
+        &errors,
+        &parsed.value,
+        if (home) |h| (if (h.len > 0) h else null) else null,
+        &field_path,
+    );
 
     var project = config.Project{
         .allocator = allocator,
@@ -167,6 +179,60 @@ pub fn loadConfig(allocator: Allocator, content: []const u8) !LoadResult {
 
     errors.deinit(allocator);
     return .{ .config = project };
+}
+
+const home_ref = "${HOME}";
+
+/// Whether the field at `path` holds a hook's commands.
+fn isHookCommands(path: []const u8) bool {
+    return std.mem.endsWith(u8, path, ".setup.commands") or
+        std.mem.endsWith(u8, path, ".activate.commands");
+}
+
+/// Replaces `${HOME}` with `home` in every string value under `v`, in place,
+/// so a zenv.json can name paths in the home directory and still be shared.
+/// Hook commands are skipped: they are shell code, and the shell that runs
+/// them expands it. Without a `home`, every value that uses it is a problem.
+/// `path` is the field path of `v`; it and the new strings live in `arena`,
+/// the tree's own.
+fn expandHome(
+    arena: Allocator,
+    allocator: Allocator,
+    errors: *ErrorList,
+    v: *json.Value,
+    home: ?[]const u8,
+    path: *std.ArrayList(u8),
+) !void {
+    switch (v.*) {
+        .string => |s| {
+            if (std.mem.find(u8, s, home_ref) == null) return;
+            if (home) |h| {
+                v.* = .{ .string = try std.mem.replaceOwned(u8, arena, s, home_ref, h) };
+            } else try addProblem(
+                allocator,
+                errors,
+                "{s} is used, but the HOME environment variable is not set",
+                .{home_ref},
+                "{s}",
+                .{path.items},
+            );
+        },
+        .array => |arr| for (arr.items, 0..) |*item, i| {
+            const len = path.items.len;
+            defer path.shrinkRetainingCapacity(len);
+            try path.print(arena, "[{d}]", .{i});
+            try expandHome(arena, allocator, errors, item, home, path);
+        },
+        .object => |obj| for (obj.keys(), obj.values()) |key, *value| {
+            const len = path.items.len;
+            defer path.shrinkRetainingCapacity(len);
+            if (len > 0) try path.append(arena, '.');
+            try path.appendSlice(arena, key);
+            if (isHookCommands(path.items)) continue;
+            try expandHome(arena, allocator, errors, value, home, path);
+        },
+        else => {},
+    }
 }
 
 /// Validates one environment AND builds its `config.Env` in the same pass.
@@ -751,8 +817,14 @@ pub const Report = enum {
 /// Reads the zenv.json at `config_path` and validates it: one read, one parse,
 /// one walk. A file that does not validate is error.InvalidFormat. A missing
 /// one is error.FileNotFound when `.quiet`, and error.InvalidFormat after
-/// saying so when `.loud`.
-pub fn load(allocator: Allocator, io: Io, config_path: []const u8, report: Report) !ProjectFile {
+/// saying so when `.loud`. `home` is the caller's HOME, for `${HOME}` in values.
+pub fn load(
+    allocator: Allocator,
+    io: Io,
+    config_path: []const u8,
+    home: ?[]const u8,
+    report: Report,
+) !ProjectFile {
     const content = Io.Dir.cwd().readFileAlloc(
         io,
         config_path,
@@ -768,7 +840,7 @@ pub fn load(allocator: Allocator, io: Io, config_path: []const u8, report: Repor
     };
     errdefer allocator.free(content);
 
-    switch (try loadConfig(allocator, content)) {
+    switch (try loadConfig(allocator, content, home)) {
         .errors => |errs| {
             var e = errs;
             defer freeErrors(allocator, &e);
@@ -791,7 +863,7 @@ const testing = std.testing;
 
 /// The errors `loadConfig` finds in `content`, or null for a valid config.
 pub fn validateJsonContent(allocator: Allocator, content: []const u8) !?ErrorList {
-    switch (try loadConfig(allocator, content)) {
+    switch (try loadConfig(allocator, content, null)) {
         .config => |c| {
             var cfg = c;
             cfg.deinit();
@@ -837,7 +909,7 @@ test "loadConfig builds a valid config (the formerly-untested build path)" {
         \\  }
         \\}
     ;
-    var result = try loadConfig(a, content);
+    var result = try loadConfig(a, content, null);
     switch (result) {
         .errors => |*e| {
             freeErrors(a, e);
@@ -857,11 +929,87 @@ test "loadConfig builds a valid config (the formerly-untested build path)" {
     }
 }
 
+test "loadConfig expands ${HOME} in values, but not in hook commands" {
+    const a = testing.allocator;
+    const content =
+        \\{
+        \\  "base_dir": "${HOME}/venvs",
+        \\  "e": {
+        \\    "target_machines": ["*"],
+        \\    "fallback_python": "${HOME}/py/bin/python3",
+        \\    "dependency_file": "${HOME}/reqs.txt",
+        \\    "dependencies": ["pkg @ file://${HOME}/src/pkg"],
+        \\    "env": { "DATA": "${HOME}/data:${HOME}/more", "PATH": { "prepend": "${HOME}/bin" } },
+        \\    "setup": { "script": "${HOME}/s.sh", "commands": ["echo ${HOME}"] },
+        \\    "activate": { "commands": ["echo ${HOME}"] }
+        \\  },
+        \\  "c": {
+        \\    "target_machines": ["*"],
+        \\    "container": { "image": "${HOME}/py.sif", "bind": ["${HOME}/data:/data"] }
+        \\  }
+        \\}
+    ;
+    var result = try loadConfig(a, content, "/home/me");
+    switch (result) {
+        .errors => |*e| {
+            freeErrors(a, e);
+            return error.TestUnexpectedResult;
+        },
+        .config => |*cfg| {
+            defer cfg.deinit();
+            const eq = testing.expectEqualStrings;
+            try eq("/home/me/venvs", cfg.base_dir);
+            const env = cfg.getEnvironment("e").?;
+            try eq("/home/me/py/bin/python3", env.fallback_python.?);
+            try eq("/home/me/reqs.txt", env.dependency_file.?);
+            try eq("pkg @ file:///home/me/src/pkg", env.dependencies.items[0]);
+            try eq("/home/me/data:/home/me/more", env.env.items[0].value);
+            try eq("/home/me/bin", env.env.items[1].value);
+            try eq("/home/me/s.sh", env.setup.script.?);
+            try eq("echo ${HOME}", env.setup.commands.items[0]);
+            try eq("echo ${HOME}", env.activate.commands.items[0]);
+            const ct = cfg.getEnvironment("c").?.container.?;
+            try eq("/home/me/py.sif", ct.image);
+            try eq("/home/me/data:/data", ct.bind.items[0]);
+        },
+    }
+}
+
+test "loadConfig: ${HOME} without a HOME is a problem at each value that uses it" {
+    const a = testing.allocator;
+    const content =
+        \\{ "e": { "target_machines": ["*"],
+        \\  "fallback_python": "${HOME}/py",
+        \\  "env": { "PATH": { "append": "${HOME}/bin" } },
+        \\  "setup": { "commands": ["echo ${HOME}"] } } }
+    ;
+    for ([_]?[]const u8{ null, "" }) |home| {
+        var result = try loadConfig(a, content, home);
+        switch (result) {
+            .config => |*cfg| {
+                cfg.deinit();
+                return error.TestUnexpectedResult;
+            },
+            .errors => |*errs| {
+                defer freeErrors(a, errs);
+                try testing.expectEqual(@as(usize, 2), errs.items.len);
+                try testing.expectEqualStrings("e.fallback_python", errs.items[0].field_path.?);
+                try testing.expectEqual(@as(usize, 2), errs.items[0].line);
+                try testing.expectEqualStrings("e.env.PATH.append", errs.items[1].field_path.?);
+                try testing.expectEqualStrings(
+                    "${HOME} is used, but the HOME environment variable is not set",
+                    errs.items[1].message,
+                );
+            },
+        }
+    }
+}
+
 test "loadConfig: base_dir is optional and defaults to .zenv" {
     const a = testing.allocator;
     var result = try loadConfig(a,
         \\{ "e": { "target_machines": ["*"] } }
-    );
+    , null);
     switch (result) {
         .errors => |*errs| {
             freeErrors(a, errs);
@@ -879,7 +1027,7 @@ test "loadConfig: empty target_machines is now an error (validate == setup)" {
     const content =
         \\{ "base_dir": "z", "e": { "target_machines": [] } }
     ;
-    var result = try loadConfig(a, content);
+    var result = try loadConfig(a, content, null);
     switch (result) {
         .config => |*cfg| {
             cfg.deinit();
@@ -897,7 +1045,7 @@ test "loadConfig: a non-string array item is rejected (strict; was silently skip
     const content =
         \\{ "base_dir": "z", "e": { "target_machines": ["ok"], "modules": ["a", 5, "b"] } }
     ;
-    var result = try loadConfig(a, content);
+    var result = try loadConfig(a, content, null);
     switch (result) {
         .config => |*cfg| {
             cfg.deinit();
@@ -919,7 +1067,7 @@ test "loadConfig: an unknown environment field is rejected by the whitelist" {
     const content =
         \\{ "base_dir": "z", "e": { "target_machines": ["*"], "bogus": 1 } }
     ;
-    var result = try loadConfig(a, content);
+    var result = try loadConfig(a, content, null);
     switch (result) {
         .config => |*cfg| {
             cfg.deinit();
@@ -1086,7 +1234,7 @@ test "loadConfig: python defaults to true and reads false" {
     const content =
         \\{ "base_dir": "zenv", "on": { "target_machines": ["*"] }, "off": { "target_machines": ["*"], "python": false } }
     ;
-    var result = try loadConfig(a, content);
+    var result = try loadConfig(a, content, null);
     switch (result) {
         .errors => |*e| {
             freeErrors(a, e);
@@ -1110,7 +1258,7 @@ test "loadConfig: env keeps file order, kinds and raw values" {
         \\  "EMPTY": ""
         \\} } }
     ;
-    var result = try loadConfig(a, content);
+    var result = try loadConfig(a, content, null);
     switch (result) {
         .errors => |*e| {
             freeErrors(a, e);
@@ -1173,7 +1321,7 @@ test "loadConfig: container builds image, options and bind" {
         \\  "image": "py.sif", "options": ["--nv"], "bind": ["/data:/data:ro"] } },
         \\  "d": { "target_machines": ["*"], "container": { "runtime": "docker", "image": "python:3.13-slim" } } }
     ;
-    var result = try loadConfig(a, content);
+    var result = try loadConfig(a, content, null);
     switch (result) {
         .errors => |*e| {
             freeErrors(a, e);

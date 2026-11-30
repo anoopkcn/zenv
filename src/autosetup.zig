@@ -391,10 +391,15 @@ const Drift = union(enum) {
 /// validation errors: the gate runs before commands that must keep working
 /// while zenv.json is missing or mid-edit. Null when the file is absent;
 /// error.InvalidFormat when it does not validate.
-fn loadQuiet(allocator: Allocator, io: Io, project_dir: []const u8) !?validation.ProjectFile {
+fn loadQuiet(
+    allocator: Allocator,
+    io: Io,
+    home: ?[]const u8,
+    project_dir: []const u8,
+) !?validation.ProjectFile {
     const config_path = try Io.Dir.path.join(allocator, &.{ project_dir, "zenv.json" });
     defer allocator.free(config_path);
-    return validation.load(allocator, io, config_path, .quiet) catch |err| switch (err) {
+    return validation.load(allocator, io, config_path, home, .quiet) catch |err| switch (err) {
         error.FileNotFound => null,
         else => err,
     };
@@ -421,7 +426,7 @@ fn currentHash(
 fn drift(ctx: Ctx, entry: *const Registry.Entry) !Drift {
     const allocator = ctx.arena;
     const io = ctx.io;
-    var file = (loadQuiet(allocator, io, entry.project_dir) catch |err| {
+    var file = (loadQuiet(allocator, io, ctx.getEnv("HOME"), entry.project_dir) catch |err| {
         if (err == error.InvalidFormat) {
             output.rawErr(
                 io,
@@ -594,7 +599,7 @@ fn rehash(
 ) !void {
     const allocator = ctx.arena;
     const io = ctx.io;
-    var file = (loadQuiet(allocator, io, project_dir) catch return) orelse return;
+    var file = (loadQuiet(allocator, io, ctx.getEnv("HOME"), project_dir) catch return) orelse return;
     defer file.deinit(allocator);
     const stamp = readStamp(allocator, io, venv_path) orelse return;
     defer stamp.deinit();
@@ -882,7 +887,7 @@ test "ensureUpToDate: no-op on match, re-setup on drift, error on failure" {
     {
         const cfg_path = try Io.Dir.path.join(a, &.{ proj, "zenv.json" });
         defer a.free(cfg_path);
-        var file = try validation.load(a, testing.io, cfg_path, .quiet);
+        var file = try validation.load(a, testing.io, cfg_path, null, .quiet);
         defer file.deinit(a);
         const env_cfg = file.project.getEnvironment("zenv-test").?;
         const h = &try computeTrackedHash(a, testing.io, proj, "zenv-test", env_cfg);
@@ -949,7 +954,7 @@ test "isStale reports drift without spawning setup" {
     {
         const cfg_path = try Io.Dir.path.join(a, &.{ proj, "zenv.json" });
         defer a.free(cfg_path);
-        var file = try validation.load(a, testing.io, cfg_path, .quiet);
+        var file = try validation.load(a, testing.io, cfg_path, null, .quiet);
         defer file.deinit(a);
         const h = &try computeTrackedHash(
             a,
@@ -985,7 +990,7 @@ test "the gate watches ./pyproject.toml for replayed groups, not otherwise" {
     var entry = try makeEntry(a, "zenv-test", proj, venv);
     const ctx = test_support.ctx(a, &test_support.no_env);
     const path = try Io.Dir.path.join(a, &.{ proj, "zenv.json" });
-    var file = try validation.load(a, io, path, .quiet);
+    var file = try validation.load(a, io, path, null, .quiet);
 
     // Built without groups: editing ./pyproject.toml is not drift.
     try recordSetup(ctx, .{
@@ -1027,7 +1032,7 @@ test "Change keeps a fresh env fresh, leaves a stale one stale, and aborts" {
     try writeAt(a, proj, "zenv.json", test_config_a);
     var entry = try makeEntry(a, "zenv-test", proj, venv);
     const ctx = test_support.ctx(a, &test_support.no_env);
-    var file = try validation.load(a, io, try Io.Dir.path.join(a, &.{ proj, "zenv.json" }), .quiet);
+    var file = try validation.load(a, io, try Io.Dir.path.join(a, &.{ proj, "zenv.json" }), null, .quiet);
     try recordSetup(ctx, .{
         .project_dir = proj,
         .env_name = "zenv-test",
@@ -1049,7 +1054,7 @@ test "Change keeps a fresh env fresh, leaves a stale one stale, and aborts" {
     change.finish(ctx, proj, "zenv-test", venv);
     try testing.expect(try isStale(ctx, &entry));
     try testing.expectEqual(@as(usize, 2), (readStamp(a, io, venv).?).value.flags.len);
-    file = try validation.load(a, io, try Io.Dir.path.join(a, &.{ proj, "zenv.json" }), .quiet);
+    file = try validation.load(a, io, try Io.Dir.path.join(a, &.{ proj, "zenv.json" }), null, .quiet);
     try recordSetup(ctx, .{
         .project_dir = proj,
         .env_name = "zenv-test",

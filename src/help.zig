@@ -338,6 +338,9 @@ const notes =
     \\  top-level key specifying the storage location for virtual environments (default:
     \\  .zenv). Paths can be absolute (e.g., /path/to/venvs) or relative to the 'zenv.json'
     \\  location.
+    \\  ${HOME} in any value is replaced by your home directory, as in "fallback_python":
+    \\  "${HOME}/opt/python/bin/python3". The setup and activate commands are left as
+    \\  written, because the shell that runs them expands it.
     \\  In an environment, "python": false builds it without a Python venv, and "env" sets
     \\  environment variables ("NAME": "value", or {"prepend": ...} / {"append": ...}).
     \\  "container": {"image": "path.sif", "options": [...], "bind": [...]} runs it in an

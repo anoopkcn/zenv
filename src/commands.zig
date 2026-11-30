@@ -311,7 +311,7 @@ fn initConfig(
     } orelse "Env config created by zenv";
 
     // An existing file may keep its envs elsewhere than the template does.
-    const base_dir = if (validation.load(a, io, config_path, .quiet)) |file|
+    const base_dir = if (validation.load(a, io, config_path, ctx.getEnv("HOME"), .quiet)) |file|
         file.project.base_dir
     else |_|
         ".zenv";
@@ -507,7 +507,7 @@ fn setupInit(ctx: Ctx, args: []const []const u8, flags: Flags) void {
             // An existing env keeps its config; refuse rather than set up
             // something other than what --no-python asked for.
             // An unusable zenv.json is reported by the load after --init.
-            if (flags.no_python and pythonDisabled(ctx.arena, io, "zenv.json", env_name) == false) {
+            if (flags.no_python and pythonDisabled(ctx.arena, io, ctx.getEnv("HOME"), "zenv.json", env_name) == false) {
                 output.printError(
                     io,
                     "zenv.json already defines '{s}' with Python. Set \"python\": false for it in zenv.json, or pick a new name.",
@@ -536,7 +536,7 @@ pub fn handleSetup(ctx: Ctx, registry: *Registry, args: []const []const u8) !voi
         std.process.exit(1);
     }
     if (flags.init_mode) setupInit(ctx, args, flags);
-    var file = try validation.load(allocator, io, "zenv.json", .loud);
+    var file = try validation.load(allocator, io, "zenv.json", ctx.getEnv("HOME"), .loud);
     defer file.deinit(allocator);
     const project = &file.project;
 
@@ -1203,7 +1203,7 @@ fn printListEntry(ctx: Ctx, stdout: *Io.Writer, entry: *const Registry.Entry) vo
 
 pub fn handleRegister(ctx: Ctx, registry: *Registry, args: []const []const u8) !void {
     const io = ctx.io;
-    var file = try validation.load(ctx.arena, io, "zenv.json", .loud);
+    var file = try validation.load(ctx.arena, io, "zenv.json", ctx.getEnv("HOME"), .loud);
     defer file.deinit(ctx.arena);
     const project = &file.project;
     // First positional, not args[2]: `zenv register --no-host myenv` must not
@@ -1529,7 +1529,7 @@ pub fn handleAdd(
     // it must be usable before anything is installed.
     const zenv_json_path = try Io.Dir.path.join(allocator, &.{ project_dir, "zenv.json" });
     defer allocator.free(zenv_json_path);
-    var file = try validation.load(allocator, io, zenv_json_path, .loud);
+    var file = try validation.load(allocator, io, zenv_json_path, ctx.getEnv("HOME"), .loud);
     defer file.deinit(allocator);
     const env_config = file.project.getEnvironment(env_name) orelse {
         output.printError(
@@ -1657,8 +1657,14 @@ test "shellWords quotes only words a shell would change" {
 /// Whether the zenv.json at `path` sets `"python": false` for `env_name`:
 /// false when the file lacks the env, null when the file is missing or
 /// invalid (callers then let the loud `validation.load` say why).
-fn pythonDisabled(allocator: Allocator, io: Io, path: []const u8, env_name: []const u8) ?bool {
-    var file = validation.load(allocator, io, path, .quiet) catch return null;
+fn pythonDisabled(
+    allocator: Allocator,
+    io: Io,
+    home: ?[]const u8,
+    path: []const u8,
+    env_name: []const u8,
+) ?bool {
+    var file = validation.load(allocator, io, path, home, .quiet) catch return null;
     defer file.deinit(allocator);
     const env = file.project.getEnvironment(env_name) orelse return false;
     return !env.python;
@@ -1881,7 +1887,7 @@ pub fn handleRemove(
     const project_dir = entry.project_dir;
 
     const zenv_json_path = try Io.Dir.path.join(allocator, &.{ project_dir, "zenv.json" });
-    const file = try validation.load(allocator, io, zenv_json_path, .loud);
+    const file = try validation.load(allocator, io, zenv_json_path, ctx.getEnv("HOME"), .loud);
     const env_config = file.project.getEnvironment(env_name) orelse {
         output.printError(
             io,
@@ -2077,14 +2083,14 @@ test "pythonDisabled reads only an explicit false in a valid zenv.json" {
     try cwd.writeFile(io, .{ .sub_path = path, .data =
         \\{ "base_dir": ".zenv", "off": { "target_machines": ["*"], "python": false }, "on": { "target_machines": ["*"], "python": true }, "unset": { "target_machines": ["*"] }, "nulls": { "target_machines": ["*"], "python": null, "dependency_file": null } }
     });
-    try std.testing.expectEqual(@as(?bool, true), pythonDisabled(a, io, path, "off"));
-    try std.testing.expectEqual(@as(?bool, false), pythonDisabled(a, io, path, "on"));
-    try std.testing.expectEqual(@as(?bool, false), pythonDisabled(a, io, path, "unset"));
-    try std.testing.expectEqual(@as(?bool, false), pythonDisabled(a, io, path, "nulls"));
-    try std.testing.expectEqual(@as(?bool, false), pythonDisabled(a, io, path, "missing"));
-    try std.testing.expectEqual(@as(?bool, null), pythonDisabled(a, io, root ++ "/nope.json", "off"));
+    try std.testing.expectEqual(@as(?bool, true), pythonDisabled(a, io, null, path, "off"));
+    try std.testing.expectEqual(@as(?bool, false), pythonDisabled(a, io, null, path, "on"));
+    try std.testing.expectEqual(@as(?bool, false), pythonDisabled(a, io, null, path, "unset"));
+    try std.testing.expectEqual(@as(?bool, false), pythonDisabled(a, io, null, path, "nulls"));
+    try std.testing.expectEqual(@as(?bool, false), pythonDisabled(a, io, null, path, "missing"));
+    try std.testing.expectEqual(@as(?bool, null), pythonDisabled(a, io, null, root ++ "/nope.json", "off"));
     try cwd.writeFile(io, .{ .sub_path = path, .data = "{ bad" });
-    try std.testing.expectEqual(@as(?bool, null), pythonDisabled(a, io, path, "off"));
+    try std.testing.expectEqual(@as(?bool, null), pythonDisabled(a, io, null, path, "off"));
 }
 
 /// `zenv clean <name|id|.> [--project] [--dry-run]`
@@ -2197,7 +2203,7 @@ fn hintBytecodeDir(ctx: Ctx, entry: *const Registry.Entry) !void {
     const a = ctx.arena;
     const io = ctx.io;
     const config_path = try Io.Dir.path.join(a, &.{ entry.project_dir, "zenv.json" });
-    const base_dir = if (validation.load(a, io, config_path, .quiet)) |file|
+    const base_dir = if (validation.load(a, io, config_path, ctx.getEnv("HOME"), .quiet)) |file|
         file.project.base_dir
     else |_|
         ".zenv";
@@ -2269,6 +2275,7 @@ pub fn handleValidate(ctx: Ctx, args: []const []const u8) !void {
         ctx.arena,
         io,
         validate_config_path,
+        ctx.getEnv("HOME"),
         .loud,
     ) catch std.process.exit(1);
     file.deinit(ctx.arena);
@@ -2481,7 +2488,7 @@ fn handleJupyterCreate(
     const zenv_json_path = try Io.Dir.path.join(ctx.arena, &.{ entry.project_dir, "zenv.json" });
     // With an unusable zenv.json the env is used as last built (the gate says
     // so); whether it has Python is then read off its venv.
-    const disabled = pythonDisabled(ctx.arena, io, zenv_json_path, entry.env_name) orelse
+    const disabled = pythonDisabled(ctx.arena, io, ctx.getEnv("HOME"), zenv_json_path, entry.env_name) orelse
         !runtime.lexists(io, try Io.Dir.path.join(ctx.arena, &.{ entry.venv_path, "bin", "python" }));
     if (disabled) return noPython(
         io,

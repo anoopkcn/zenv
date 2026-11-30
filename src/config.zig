@@ -1,5 +1,6 @@
 //! The typed form of a project's zenv.json, as `validation.loadConfig` builds
-//! it.
+//! it: `${HOME}` in a value is already the home directory, except in hook
+//! commands.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -19,7 +20,8 @@ pub const Hook = struct {
 
 /// One entry of an env's `env` object in zenv.json: set NAME to `value`, or
 /// add `value` to the front or back of a PATH-like NAME. `value` is as
-/// written, before `${ZENV_ENV_DIR}` / `${ZENV_PROJECT_DIR}` expansion.
+/// written but for `${HOME}`, before `${ZENV_ENV_DIR}` / `${ZENV_PROJECT_DIR}`
+/// expansion.
 pub const EnvVar = struct {
     name: []const u8,
     value: []const u8,

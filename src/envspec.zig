@@ -165,8 +165,9 @@ pub fn plainOps(allocator: Allocator, venv_path: []const u8) ![]const Op {
 pub const container_ops = [_]Op{.{ .op = .set, .name = "PYTHONNOUSERSITE", .value = "1" }};
 
 /// `value` with `${ZENV_ENV_DIR}` and `${ZENV_PROJECT_DIR}` replaced by the
-/// env and project directories. Anything else, `$HOME` included, stays
-/// literal, so the value is the same in every shell and in `zenv run`.
+/// env and project directories. `${HOME}` was replaced when zenv.json was
+/// loaded. Anything else, `$HOME` included, stays literal, so the value is
+/// the same in every shell and in `zenv run`.
 fn expandValue(
     allocator: Allocator,
     value: []const u8,
