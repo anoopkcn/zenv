@@ -17,6 +17,7 @@ pub const Flag = enum {
     @"--reuse-module-cache",
     @"--no-python",
     @"--group",
+    @"--dry-run",
 };
 
 /// The flag `arg` spells, by its long name or its one-letter alias.
@@ -58,6 +59,8 @@ pub const Flags = struct {
     no_python: bool = false,
     /// --reuse-module-cache
     reuse_module_cache: bool = false,
+    /// --dry-run (add, remove)
+    dry_run: bool = false,
 
     /// The field each flag sets; null for a flag with a value (see `groups`).
     const fields: std.enums.EnumFieldStruct(Flag, ?[]const u8, null) = .{
@@ -75,6 +78,7 @@ pub const Flags = struct {
         .@"--reuse-module-cache" = "reuse_module_cache",
         .@"--no-python" = "no_python",
         .@"--group" = null,
+        .@"--dry-run" = "dry_run",
     };
 
     pub fn parse(args: []const []const u8) Flags {

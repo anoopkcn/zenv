@@ -79,7 +79,7 @@ const setup_flags = [_]Flag{
     .@"--group",
 };
 const register_flags = [_]Flag{.@"--no-host"};
-const add_flags = [_]Flag{ .@"--dev", .@"--group", .@"--zenv", .@"--uv", .@"--pip" };
+const add_flags = [_]Flag{ .@"--dev", .@"--group", .@"--zenv", .@"--uv", .@"--pip", .@"--dry-run" };
 /// The same flags pick the manifest `remove` looks in.
 const remove_flags = add_flags;
 
@@ -1485,7 +1485,7 @@ pub fn handleAdd(
     const env_id = positional(args, 0) orelse {
         output.printError(
             io,
-            "Missing environment name. Usage: zenv add <name|id|.> <package> [--dev | --group <name>] [--zenv] [--uv|--pip]",
+            "Missing environment name. Usage: zenv add <name|id|.> <package> [--dev | --group <name>] [--zenv] [--uv|--pip] [--dry-run]",
             .{},
         );
         return error.ArgsError;
@@ -1493,7 +1493,7 @@ pub fn handleAdd(
     const package = positional(args, 1) orelse {
         output.printError(
             io,
-            "Missing package name. Usage: zenv add <name|id|.> <package> [--dev | --group <name>] [--zenv] [--uv|--pip]",
+            "Missing package name. Usage: zenv add <name|id|.> <package> [--dev | --group <name>] [--zenv] [--uv|--pip] [--dry-run]",
             .{},
         );
         return error.ArgsError;
@@ -1558,6 +1558,14 @@ pub fn handleAdd(
     }
     // A container env installs inside its image (its bin/python points there).
     if (launch.containerOf(ctx, entry.venv_path) != null) {
+        if (flags.dry_run) {
+            output.printError(
+                io,
+                "'--dry-run' does not work for '{s}': it runs in a container image, where 'zenv add' installs by rebuilding the env.",
+                .{env_name},
+            );
+            return error.ArgsError;
+        }
         const record = try sources.recordTarget(
             allocator,
             io,
@@ -1571,7 +1579,8 @@ pub fn handleAdd(
     // Python was just turned on for an env built without it: build the venv
     // first (zenv.json changed, so the gate rebuilds).
     if (!try venvHasPython(allocator, io, entry.venv_path)) {
-        try autosetup.ensureUpToDate(ctx, entry);
+        // A dry run changes nothing, so it cannot build the venv first.
+        if (!flags.dry_run) try autosetup.ensureUpToDate(ctx, entry);
         if (!try venvHasPython(allocator, io, entry.venv_path)) {
             output.printError(
                 io,
@@ -1593,13 +1602,20 @@ pub fn handleAdd(
         flags.zenv_only,
     );
 
+    const uv = try envbuild.resolveUv(ctx, addInstaller(allocator, io, flags, entry.venv_path));
+    if (flags.dry_run) {
+        try installPackage(ctx, entry.venv_path, project_dir, package, uv, true);
+        output.print(io, "Would record '{s}' in {s}.", .{ package, try record.describe(allocator) });
+        output.print(io, "Dry run: nothing was installed or recorded.", .{});
+        return;
+    }
+
     // Recording the package changes a tracked manifest, and the install below
     // makes the env match it again: an env up to date now stays so.
     var change = try autosetup.Change.begin(ctx, entry);
 
     // 1. Install into the venv (only persist below if this succeeds).
-    const uv = try envbuild.resolveUv(ctx, addInstaller(allocator, io, flags, entry.venv_path));
-    try installPackage(ctx, entry.venv_path, project_dir, package, uv);
+    try installPackage(ctx, entry.venv_path, project_dir, package, uv, false);
     // The venv's record of its requirements; the next add resolves with it.
     envbuild.recordAdded(allocator, io, entry.venv_path, package) catch {};
 
@@ -1714,7 +1730,8 @@ fn addInstaller(allocator: Allocator, io: Io, flags: Flags, venv_path: []const u
 /// Installs `package` into the activated environment with `uv` (a path, from
 /// `envbuild.resolveUv`), or pip when null. With uv in an env whose modules
 /// provide Python packages, it is resolved against them as setup does
-/// (`envbuild.addWithModules`). A non-zero installer exit maps to
+/// (`envbuild.addWithModules`). With `dry_run` the installer only reports
+/// what it would change. A non-zero installer exit maps to
 /// error.ProcessError.
 fn installPackage(
     ctx: Ctx,
@@ -1722,10 +1739,15 @@ fn installPackage(
     project_dir: []const u8,
     package: []const u8,
     uv: ?[]const u8,
+    dry_run: bool,
 ) !void {
     const io = ctx.io;
-    output.print(io, "Installing '{s}'...", .{package});
+    if (dry_run) {
+        output.print(io, "Checking what installing '{s}' would change...", .{package});
+    } else output.print(io, "Installing '{s}'...", .{package});
     if (uv) |exe| if (try launch.environ(ctx, venv_path)) |env| {
+        var built_with = autosetup.builtWith(ctx.arena, io, venv_path);
+        built_with.dry_run = dry_run;
         if (envbuild.addWithModules(
             ctx,
             exe,
@@ -1733,7 +1755,7 @@ fn installPackage(
             project_dir,
             &env,
             package,
-            autosetup.builtWith(ctx.arena, io, venv_path),
+            built_with,
         )) |done| {
             if (done) return;
         } else |err| {
@@ -1745,7 +1767,10 @@ fn installPackage(
     // purges modules, which would drop a uv that a module provides.
     const command: []const u8 = uv orelse "python";
     const cmd_args: []const []const u8 = if (uv != null)
-        &.{ "pip", "install", package }
+        (if (dry_run) &.{ "pip", "install", "--dry-run", package } else &.{ "pip", "install", package })
+    else if (dry_run)
+        // pip's own dry run does not say what it would uninstall.
+        &.{ "-c", pip_dry_run, package }
     else
         &.{ "-m", "pip", "install", "--no-build-isolation", package };
 
@@ -1759,6 +1784,49 @@ fn installPackage(
         return error.ProcessError;
     }
 }
+
+/// Run with the env's Python and a requirement: has pip resolve it without
+/// installing (`--dry-run --report`, pip 22.2 or later) and prints what would
+/// change in the venv in uv's format, ` - name==old` and ` + name==new`. pip's
+/// own dry run lists only what it would install. Exits with pip's status when
+/// the resolution fails.
+const pip_dry_run =
+    \\import json, re, subprocess, sys, sysconfig
+    \\from importlib import metadata
+    \\
+    \\def norm(name):
+    \\    return re.sub(r"[-_.]+", "-", name or "").lower()
+    \\
+    \\r = subprocess.run(
+    \\    [sys.executable, "-m", "pip", "install", "--dry-run", "--quiet",
+    \\     "--no-build-isolation", "--report", "-", sys.argv[1]],
+    \\    stdout=subprocess.PIPE, universal_newlines=True)
+    \\if r.returncode:
+    \\    sys.exit(r.returncode)
+    \\new = {}
+    \\for item in json.loads(r.stdout).get("install", []):
+    \\    meta = item["metadata"]
+    \\    new[norm(meta["name"])] = (meta["name"], meta["version"])
+    \\paths = sysconfig.get_paths()
+    \\old = {}
+    \\for d in metadata.distributions(path=[paths["purelib"], paths["platlib"]]):
+    \\    if norm(d.metadata["Name"]) in new:
+    \\        old[norm(d.metadata["Name"])] = (d.metadata["Name"], d.version)
+    \\
+    \\def count(n):
+    \\    return "%d package%s" % (n, "" if n == 1 else "s")
+    \\
+    \\if not new:
+    \\    print("Would make no changes")
+    \\    sys.exit(0)
+    \\if old:
+    \\    print("Would uninstall " + count(len(old)))
+    \\print("Would install " + count(len(new)))
+    \\for key in sorted(new):
+    \\    if key in old:
+    \\        print(" - %s==%s" % old[key])
+    \\    print(" + %s==%s" % new[key])
+;
 
 /// The dependency group `zenv add` records into, and `zenv remove` removes
 /// from: the one `--group` names, else `dev` for `--dev`, else null (a runtime
@@ -1849,12 +1917,12 @@ fn addByRebuild(
     output.print(io, "Added '{s}' to environment '{s}'.", .{ package, entry.env_name });
 }
 
-/// `zenv remove <name|id|.> <package> [--dev | --group <name>] [--zenv] [--uv|--pip]`
+/// `zenv remove <name|id|.> <package> [--dev | --group <name>] [--zenv] [--uv|--pip] [--dry-run]`
 /// Undoes `zenv add`: takes `<package>` out of the manifest the same flags
 /// make `add` record it in, then uninstalls it from the venv, unless another
 /// manifest of the env or an installed package still needs it. The manifest
 /// comes FIRST: a failed uninstall leaves a package too many, never one
-/// that is recorded but missing.
+/// that is recorded but missing. `--dry-run` only says what it would do.
 pub fn handleRemove(
     ctx: Ctx,
     registry: *const Registry,
@@ -1862,7 +1930,7 @@ pub fn handleRemove(
 ) !void {
     const io = ctx.io;
     const allocator = ctx.arena;
-    const usage = "Usage: zenv remove <name|id|.> <package> [--dev | --group <name>] [--zenv] [--uv|--pip]";
+    const usage = "Usage: zenv remove <name|id|.> <package> [--dev | --group <name>] [--zenv] [--uv|--pip] [--dry-run]";
     const env_id = positional(args, 0) orelse {
         output.printError(io, "Missing environment name. " ++ usage, .{});
         return error.ArgsError;
@@ -1911,6 +1979,7 @@ pub fn handleRemove(
     const change = try autosetup.Change.begin(ctx, entry);
 
     // 1. Take it out of the manifest.
+    const dry_run = flags.dry_run;
     const removed = sources.unrecord(
         allocator,
         io,
@@ -1918,7 +1987,7 @@ pub fn handleRemove(
         env_name,
         target,
         package,
-        .remove,
+        if (dry_run) .check else .remove,
     ) catch |err| {
         output.printError(io, "Removing '{s}' from its manifest failed: {t}.", .{ package, err });
         return error.RecordFailed;
@@ -1947,11 +2016,15 @@ pub fn handleRemove(
         );
         return error.NotRecorded;
     };
-    output.print(io, "Removed '{s}' from {s}.", .{ package, try place.describe(allocator) });
+    const verb = if (dry_run) "Would remove" else "Removed";
+    const where = try place.describe(allocator);
+    output.print(io, "{s} '{s}' from {s}.", .{ verb, package, where });
 
-    // 2. Uninstall it, unless the env still needs it.
-    if (elsewhere.len > 0) {
-        for (elsewhere) |e| output.print(
+    // 2. Uninstall it, unless the env still needs it. A dry run left it in `where`.
+    var still: std.ArrayList(sources.Recorded) = .empty;
+    for (elsewhere) |e| if (!std.mem.eql(u8, e.where, where)) try still.append(allocator, e);
+    if (still.items.len > 0) {
+        for (still.items) |e| output.print(
             io,
             "'{s}' stays installed: it is still recorded in {s}.",
             .{ package, e.where },
@@ -1961,12 +2034,16 @@ pub fn handleRemove(
     {
         // (A container env's interpreter link resolves only in its image.)
         // The venv's record of its requirements; the next add resolves with it.
-        envbuild.recordRemoved(allocator, io, entry.venv_path, package) catch {};
+        if (!dry_run) envbuild.recordRemoved(allocator, io, entry.venv_path, package) catch {};
         if (try uninstallPackage(ctx, entry.venv_path, package, flags)) output.print(
             io,
-            "Removed '{s}' from environment '{s}'.",
-            .{ package, env_name },
+            "{s} '{s}' from environment '{s}'.",
+            .{ verb, package, env_name },
         );
+    }
+    if (dry_run) {
+        output.print(io, "Dry run: nothing was uninstalled or changed in a manifest.", .{});
+        return;
     }
     change.finish(ctx, project_dir, env_name, entry.venv_path);
 }
@@ -2016,8 +2093,8 @@ const Probe = struct {
 /// container image provides it, or it was never installed). Packages that
 /// only it required stay installed, as with `pip uninstall`. `flags` are the
 /// command's, for the installer (see `addInstaller`). Returns whether it
-/// uninstalled the package; a non-zero uninstaller exit maps to
-/// error.ProcessError.
+/// uninstalled the package, or with --dry-run whether it would; a non-zero
+/// uninstaller exit maps to error.ProcessError.
 fn uninstallPackage(ctx: Ctx, venv_path: []const u8, package: []const u8, flags: Flags) !bool {
     const io = ctx.io;
     const probe = launch.start(
@@ -2045,6 +2122,8 @@ fn uninstallPackage(ctx: Ctx, venv_path: []const u8, package: []const u8, flags:
         else => {},
     }
 
+    // The probe found it in the venv and unneeded: what `remove` would uninstall.
+    if (flags.dry_run) return true;
     output.print(io, "Uninstalling '{s}'...", .{package});
     // The host's uv is not in a container image; the image's pip is used there.
     const uv = if (launch.containerOf(ctx, venv_path) != null)

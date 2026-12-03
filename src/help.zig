@@ -130,7 +130,7 @@ const topics = [_]Topic{
     },
     .{
         .commands = &.{.add},
-        .synopsis = "add <name|id|.> <package> [--dev | --group <name>] [--zenv] [--uv|--pip]",
+        .synopsis = "add <name|id|.> <package> [--dev | --group <name>] [--zenv] [--uv|--pip] [--dry-run]",
         .entry =
         \\  add <name|id|.> <package>  Installs <package> into the environment and records it in the
         \\                             project's manifest (requirements.txt / pyproject.toml / zenv.json).
@@ -138,7 +138,8 @@ const topics = [_]Topic{
         \\                             package again updates its recorded version.
         \\                             Options: --dev (dev dependency), --group <name> (dependency
         \\                             group), --zenv (record only in zenv.json), --uv / --pip
-        \\                             (installer; default: uv when found).
+        \\                             (installer; default: uv when found), --dry-run (only show
+        \\                             what would change).
         \\                             Refused for environments with "python": false.
         ,
         .options =
@@ -157,18 +158,26 @@ const topics = [_]Topic{
         \\  --uv, --pip                Installs with 'uv pip install' or 'python -m pip install'.
         \\                             Default: the --uv/--pip the env was set up with, else uv when
         \\                             it is on PATH, else pip.
+        \\
+        \\  --dry-run                  Resolves the package and shows what installing it would change:
+        \\                             ' - name==old' for each package it would uninstall, upgrade or
+        \\                             downgrade, ' + name==new' for each it would install. Then says
+        \\                             where the package would be recorded. Installs and records
+        \\                             nothing. With pip it needs pip 22.2 or later. Not available for
+        \\                             an environment in a container image.
         ,
     },
     .{
         .commands = &.{.remove},
-        .synopsis = "remove <name|id|.> <package> [--dev | --group <name>] [--zenv] [--uv|--pip]",
+        .synopsis = "remove <name|id|.> <package> [--dev | --group <name>] [--zenv] [--uv|--pip] [--dry-run]",
         .entry =
         \\  remove <name|id|.> <package>
         \\                             Undoes 'zenv add': removes <package> from the project's manifest
         \\                             and uninstalls it from the environment. A version given with
         \\                             the name is ignored.
         \\                             Options: --dev, --group <name> and --zenv pick the manifest as
-        \\                             they do for 'add'; --uv / --pip pick the uninstaller.
+        \\                             they do for 'add'; --uv / --pip pick the uninstaller;
+        \\                             --dry-run only shows what would be removed.
         \\                             To delete a whole environment, use 'zenv rm'.
         ,
         .options =
@@ -181,6 +190,9 @@ const topics = [_]Topic{
         \\  --uv, --pip                Uninstalls with 'uv pip uninstall' or 'python -m pip uninstall',
         \\                             chosen as for 'add'. An environment in a container image always
         \\                             uses the image's pip.
+        \\
+        \\  --dry-run                  Says which manifest the package would be removed from and
+        \\                             whether it would be uninstalled, and changes nothing.
         \\
         \\  The package stays installed when another manifest of the environment still records it, or
         \\  an installed package requires it. Packages that only it required stay installed too.

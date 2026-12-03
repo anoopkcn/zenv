@@ -1562,7 +1562,9 @@ fn install(
     args: []const []const u8,
     what: []const u8,
 ) !void {
-    const argv = try installerArgv(c.arena, venv_python, opts.uv, opts.flags.no_cache, opts.box != null, args);
+    // Only `zenv add --dry-run` sets dry_run; setup never does.
+    const all = if (opts.flags.dry_run) try std.mem.concat(c.arena, []const u8, &.{ args, &.{"--dry-run"} }) else args;
+    const argv = try installerArgv(c.arena, venv_python, opts.uv, opts.flags.no_cache, opts.box != null, all);
     const t = try runStep(c, opts.box, argv, env, opts.project_dir);
     if (!t.success()) return fail(c, "Installation failed while {s}.", .{what});
 }
@@ -1893,7 +1895,9 @@ fn installAgainstProvided(
         info(c, "No dependencies to install.", .{});
         return;
     }
-    info(c, "Installing {d} resolved package(s) with --no-deps", .{r.install.len});
+    if (opts.flags.dry_run) {
+        info(c, "Checking what installing {d} resolved package(s) with --no-deps would change", .{r.install.len});
+    } else info(c, "Installing {d} resolved package(s) with --no-deps", .{r.install.len});
     try cwd.writeFile(c.io, .{ .sub_path = resolved_path, .data = try linesOf(a, r.install) });
     try install(
         c,
@@ -1911,7 +1915,8 @@ fn installAgainstProvided(
 /// requirements against the module packages, so a module package it depends
 /// on is used rather than installed again. Returns false, having installed
 /// nothing, when PYTHONPATH provides no packages or `flags` has --force (the
-/// env's own setup flags): a plain `uv pip install` is right then.
+/// env's own setup flags): a plain `uv pip install` is right then. With
+/// `flags.dry_run` uv only reports what the install would change.
 pub fn addWithModules(
     c: Ctx,
     uv: []const u8,

@@ -158,6 +158,12 @@ zenv add myenv pytest --dev
 
 zenv installs packages with [uv](https://docs.astral.sh/uv/) when uv is installed, and with pip otherwise.
 
+Adding a package can upgrade or downgrade packages that are already installed. To see that first, add `--dry-run`. zenv then lists the packages it would install, upgrade, downgrade or uninstall, and says where it would record the package, but installs and records nothing.
+
+```sh
+zenv add myenv "pillow<11" --dry-run
+```
+
 `zenv remove` undoes `zenv add`. It takes the package out of the file it was written into and uninstalls it from the environment.
 
 ```sh
@@ -165,7 +171,7 @@ zenv remove myenv requests
 zenv remove myenv pytest --dev
 ```
 
-Give `zenv remove` the same options you gave `zenv add`, such as `--dev`, so that it looks in the same place. When the package is written down somewhere else, zenv removes nothing and tells you which option to use. A package stays installed when another package in the environment still requires it. Packages that were installed only because the removed package required them also stay, until the environment is next rebuilt.
+Give `zenv remove` the same options you gave `zenv add`, such as `--dev`, so that it looks in the same place. When the package is written down somewhere else, zenv removes nothing and tells you which option to use. A package stays installed when another package in the environment still requires it. Packages that were installed only because the removed package required them also stay, until the environment is next rebuilt. `zenv remove --dry-run` says what would be removed and changes nothing.
 
 ### Environments that stay up to date
 
