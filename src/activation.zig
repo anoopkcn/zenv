@@ -292,12 +292,12 @@ fn renderSh(a: Allocator, spec: *const Spec) ![]u8 {
     // says so with ZENV_CONTAINER; a shell on the host is refused.
     if (spec.container != null) try w.print(
         \\if [ -z "${{ZENV_CONTAINER:-}}" ] ; then
-        \\    echo "{s}" >&2
+        \\    echo '{f}' >&2
         \\    return 1 2> /dev/null || exit 1
         \\fi
         \\
         \\
-    , .{try containerRefusal(a, spec.name)});
+    , .{sq(try containerRefusal(a, spec.name))});
     try w.print(
         \\# Leave a previous environment (zenv or plain venv) with its own
         \\# deactivate: only it knows what that environment set.
@@ -460,8 +460,8 @@ fn containerRefusal(a: Allocator, name: []const u8) ![]const u8 {
 fn renderCsh(a: Allocator, spec: *const Spec) ![]u8 {
     if (spec.container != null) return std.fmt.allocPrint(
         a,
-        "echo \"{s}\"\n",
-        .{try containerRefusal(a, spec.name)},
+        "echo '{f}'\n",
+        .{csq(try containerRefusal(a, spec.name))},
     );
     var buf: Writer.Allocating = .init(a);
     const w = &buf.writer;
@@ -478,7 +478,8 @@ fn renderCsh(a: Allocator, spec: *const Spec) ![]u8 {
         \\    deactivate
         \\endif
         \\
-        \\alias deactivate 'source "{f}" \!*'
+        \\set _ZENV_DEACTIVATE = '{f}'
+        \\alias deactivate 'source $_ZENV_DEACTIVATE:q \!*'
         \\# Undo a previous activation without dropping the alias.
         \\deactivate nondestructive
         \\
@@ -567,7 +568,10 @@ fn renderCshDeactivate(a: Allocator, spec: *const Spec) ![]u8 {
         \\    unset _ZENV_ACTIVE
         \\endif
         \\rehash
-        \\if ( "$argv" != "nondestructive" ) unalias deactivate
+        \\if ( "$argv" != "nondestructive" ) then
+        \\    unalias deactivate
+        \\    unset _ZENV_DEACTIVATE
+        \\endif
         \\
     );
     return buf.toOwnedSlice();
@@ -651,8 +655,8 @@ const csh_syntax: Syntax = .{
 fn renderFish(a: Allocator, spec: *const Spec) ![]u8 {
     if (spec.container != null) return std.fmt.allocPrint(
         a,
-        "echo \"{s}\" >&2\nreturn 1\n",
-        .{try containerRefusal(a, spec.name)},
+        "echo '{f}' >&2\nreturn 1\n",
+        .{fsq(try containerRefusal(a, spec.name))},
     );
     var buf: Writer.Allocating = .init(a);
     const w = &buf.writer;
@@ -743,12 +747,16 @@ fn renderFish(a: Allocator, spec: *const Spec) ![]u8 {
     return buf.toOwnedSlice();
 }
 
-/// fish keeps variables whose name ends in PATH as lists that it exports
-/// joined by ':'; list operations then prepend/append without a stray ':'
-/// when the old value is empty. Other variables are plain strings.
+/// fish automatically exports only PATH, CDPATH and MANPATH as colon-joined
+/// lists; list operations then prepend/append without a stray ':' when the old
+/// value is empty. Other variables (including LD_LIBRARY_PATH and PYTHONPATH)
+/// would be exported space-separated if set as lists, so they are plain
+/// colon-joined strings.
 fn writeFishOp(w: *Writer, op: Op, ind: usize) Writer.Error!void {
     try indent(w, ind);
-    const path_like = std.mem.endsWith(u8, op.name, "PATH");
+    const path_like = std.mem.eql(u8, op.name, "PATH") or
+        std.mem.eql(u8, op.name, "CDPATH") or
+        std.mem.eql(u8, op.name, "MANPATH");
     switch (op.op) {
         .set => try w.print("set -gx {s} '{f}'\n", .{ op.name, fsq(op.value) }),
         .unset => try w.print("set -e {s}\n", .{op.name}),
@@ -994,7 +1002,8 @@ test "renderCsh / renderCshDeactivate: setenv ops, alias, hooks skipped" {
     var spec = try testSpec(a);
     spec.activate_commands = &.{"export FOO=bar"};
     const out = try renderCsh(a, &spec);
-    try expectContains(out, "alias deactivate 'source \"/p/.zenv/demo/deactivate.csh\" \\!*'");
+    try expectContains(out, "set _ZENV_DEACTIVATE = '/p/.zenv/demo/deactivate.csh'\n");
+    try expectContains(out, "alias deactivate 'source $_ZENV_DEACTIVATE:q \\!*'");
     // The previous environment's own deactivate runs before the alias is replaced.
     const prev = std.mem.find(
         u8,
@@ -1009,20 +1018,27 @@ test "renderCsh / renderCshDeactivate: setenv ops, alias, hooks skipped" {
     try expectContains(out, "were skipped");
     try expectNotContains(out, "export FOO=bar");
 
+    // Special characters in the venv path stay single-quoted in _ZENV_DEACTIVATE.
+    var weird = try testSpec(a);
+    weird.venv = "/p/$HOME/it's!/demo";
+    const weird_csh = try renderCsh(a, &weird);
+    try expectContains(weird_csh, "set _ZENV_DEACTIVATE = '/p/$HOME/it'\\''s\\!/demo/deactivate.csh'\n");
+
     const de = try renderCshDeactivate(a, &spec);
     try expectContains(de, "setenv PATH \"$_OLD_VIRTUAL_PATH\"");
     try expectContains(de, "unsetenv VIRTUAL_ENV\n");
     try expectContains(de, "unsetenv ZENV_ENV_DIR");
-    try expectContains(de, "if ( \"$argv\" != \"nondestructive\" ) unalias deactivate");
+    try expectContains(de, "if ( \"$argv\" != \"nondestructive\" ) then\n    unalias deactivate\n    unset _ZENV_DEACTIVATE\nendif");
 }
 
-test "renderFish: list ops for PATH-like vars, string ops otherwise, deactivate" {
+test "renderFish: list ops for fish path vars, colon-joined strings otherwise, deactivate" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var spec = try testSpec(a);
     const mod_ops = [_]Op{
         .{ .op = .prepend, .name = "LD_LIBRARY_PATH", .value = "/m/lib" },
+        .{ .op = .prepend, .name = "PYTHONPATH", .value = "/m/py" },
         .{ .op = .append, .name = "MANPATH", .value = "/m/man" },
         .{ .op = .prepend, .name = "PYTHONSTARTUP_DIRS", .value = "/m/x" },
         .{ .op = .set, .name = "BANG", .value = "it's a \\ and ! and\nnewline" },
@@ -1038,7 +1054,8 @@ test "renderFish: list ops for PATH-like vars, string ops otherwise, deactivate"
     const out = try renderFish(a, &spec);
 
     try expectContains(out, "set -gx PATH '/p/.zenv/demo/bin' $PATH\n");
-    try expectContains(out, "    set -gx LD_LIBRARY_PATH '/m/lib' $LD_LIBRARY_PATH\n");
+    try expectContains(out, "        set -gx LD_LIBRARY_PATH '/m/lib:'\"$LD_LIBRARY_PATH\"\n");
+    try expectContains(out, "        set -gx PYTHONPATH '/m/py:'\"$PYTHONPATH\"\n");
     try expectContains(out, "    set -gx MANPATH $MANPATH '/m/man'\n");
     try expectContains(out, "set -gx PYTHONSTARTUP_DIRS '/m/x:'\"$PYTHONSTARTUP_DIRS\"");
     try expectContains(out, "set -gx BANG 'it\\'s a \\\\ and ! and\nnewline'");
