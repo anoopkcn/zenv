@@ -131,18 +131,16 @@ const Build = struct {
 /// The `Build` that setup flag tokens (`cli.Flags.buildTokens`) describe.
 /// Groups borrow from `tokens`; the list is allocated with `allocator`.
 fn buildOf(allocator: Allocator, tokens: []const []const u8) !Build {
-    var groups: std.ArrayList([]const u8) = .empty;
-    var i: usize = 0;
-    while (i + 1 < tokens.len) : (i += 1) {
-        if (std.mem.eql(u8, tokens[i], "--group")) try groups.append(allocator, tokens[i + 1]);
-    }
-    return .{ .groups = try groups.toOwnedSlice(allocator), .editable = cli.Flags.parse(tokens).editable };
+    return .{
+        .groups = try cli.groups(allocator, tokens),
+        .editable = cli.Flags.parse(tokens).editable,
+    };
 }
 
 /// Lowercase-hex SHA-1 over what `env_name` is built from, in a fixed order:
 /// its part of zenv.json (`zenv_json`: the content, or why it could not be
-/// read), then dependency_file, modules_file and setup.script when
-/// configured, a local container image, and the project's ./pyproject.toml
+/// read), then dependency_file, modules_file, setup.script and activate.script
+/// when configured, a local container image, and the project's ./pyproject.toml
 /// when `build` reads it as well. `anchor_dir` is the setup cwd when
 /// recording the stamp and the entry's project_dir when checking — these are
 /// the same directory, which is what makes the two call sites agree. A part
@@ -163,6 +161,7 @@ fn hashTracked(
         .{ "deps", env_config.dependency_file },
         .{ "modules", env_config.modules_file },
         .{ "setup_script", env_config.setup.script },
+        .{ "activate_script", env_config.activate.script },
     };
     for (tracked) |t| {
         const key, const configured = t;
@@ -293,15 +292,9 @@ fn addReplayGroup(
 ) !ReplayGroup {
     const stamp = readStamp(allocator, io, venv_path) orelse return .no_record;
     defer stamp.deinit();
-    const old_flags = stamp.value.flags;
-    var i: usize = 0;
-    while (i + 1 < old_flags.len) : (i += 1) {
-        if (std.mem.eql(
-            u8,
-            old_flags[i],
-            "--group",
-        ) and deps.sameName(old_flags[i + 1], group)) return .already;
-    }
+    const existing = try cli.groups(allocator, stamp.value.flags);
+    defer allocator.free(existing);
+    for (existing) |g| if (deps.sameName(g, group)) return .already;
     const new_flags = try std.mem.concat(
         allocator,
         []const u8,
@@ -1017,6 +1010,51 @@ test "the gate watches ./pyproject.toml for replayed groups, not otherwise" {
     try writeAt(a, proj, "pyproject.toml", "[dependency-groups]\ndemo = [\"idna\"]\n");
     try testing.expect(try isStale(ctx, &entry));
     try testing.expect(builtWith(a, io, venv).use_uv);
+    // replayedGroups reads bare stamp tokens starting at index 0.
+    try recordSetup(ctx, .{
+        .project_dir = proj,
+        .env_name = "zenv-test",
+        .venv_dir = venv,
+        .file = &file,
+        .flags = .{},
+        .groups = &.{ "demo", "docs" },
+    });
+    const replayed = try replayedGroups(a, io, venv);
+    try testing.expectEqual(@as(usize, 2), replayed.len);
+    try testing.expectEqualStrings("demo", replayed[0]);
+    try testing.expectEqualStrings("docs", replayed[1]);
+    _ = &entry;
+}
+
+test "editing activate.script triggers drift" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    const proj = try testDir(a, "activate_script_proj");
+    defer Io.Dir.cwd().deleteTree(io, proj) catch {};
+    const venv = try testDir(a, "activate_script_venv");
+    defer Io.Dir.cwd().deleteTree(io, venv) catch {};
+    try writeAt(a, proj, "zenv.json",
+        \\{ "zenv-test": { "target_machines": ["*"], "activate": { "script": "act.sh" } } }
+    );
+    try writeAt(a, proj, "act.sh", "export FOO=1\n");
+
+    var entry = try makeEntry(a, "zenv-test", proj, venv);
+    const ctx = test_support.ctx(a, &test_support.no_env);
+    const path = try Io.Dir.path.join(a, &.{ proj, "zenv.json" });
+    var file = try validation.load(a, io, path, null, .quiet);
+    try recordSetup(ctx, .{
+        .project_dir = proj,
+        .env_name = "zenv-test",
+        .venv_dir = venv,
+        .file = &file,
+        .flags = .{},
+        .groups = &.{},
+    });
+    try testing.expect(!try isStale(ctx, &entry));
+    try writeAt(a, proj, "act.sh", "export FOO=2\n");
+    try testing.expect(try isStale(ctx, &entry));
     _ = &entry;
 }
 

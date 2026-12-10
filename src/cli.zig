@@ -155,8 +155,9 @@ pub fn unknownFlag(args: []const []const u8, allowed: []const Flag) ?[]const u8 
 }
 
 /// The dependency groups named by `--group NAME` and `--group=NAME`, in order,
-/// without exact repeats. Names borrow from `args`. `badGroup` has refused a
-/// missing or invalid name before this is called.
+/// without exact repeats. Names borrow from `args`. Works on both a full CLI
+/// argv and bare flag slices (`.zenv.stamp`'s `flags`). `badGroup` has refused
+/// a missing or invalid name before this is called on CLI input.
 pub fn groups(allocator: std.mem.Allocator, args: []const []const u8) ![]const []const u8 {
     var list: std.ArrayList([]const u8) = .empty;
     errdefer list.deinit(allocator);
@@ -194,10 +195,10 @@ fn validGroupName(name: []const u8) bool {
     return true;
 }
 
-/// Iterates the `--group` arguments of a command line.
+/// Iterates the `--group` arguments of a command line or flag token slice.
 const GroupArgs = struct {
     args: []const []const u8,
-    i: usize = 2,
+    i: usize = 0,
 
     const Item = struct {
         /// `--group` or `--group=NAME`, as given.
