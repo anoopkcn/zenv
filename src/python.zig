@@ -26,8 +26,29 @@ fn hasPython3(allocator: Allocator, io: Io, dir: []const u8) !bool {
     return true;
 }
 
+fn isValidVersion(version: []const u8) bool {
+    if (std.mem.find(u8, version, "..") != null) return false;
+    for (version) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '_' and c != '+' and c != '-') {
+            return false;
+        }
+    }
+    return Release.parse(version) != null;
+}
+
+fn requireValidVersion(io: Io, version: []const u8) error{ArgsError}!void {
+    if (isValidVersion(version)) return;
+    output.printError(
+        io,
+        "Invalid Python version '{s}'. Expected a release version such as '3.12.1'.",
+        .{version},
+    );
+    return error.ArgsError;
+}
+
 /// Get path to the Python version for "use" command
 fn getPythonVersionPath(ctx: Ctx, version: []const u8) ![]const u8 {
+    try requireValidVersion(ctx.io, version);
     const install_dir = try paths.zenvPath(
         ctx.arena,
         ctx.env,
@@ -152,7 +173,8 @@ pub fn pinnedPath(ctx: Ctx) !?[]const u8 {
             return err;
         },
     };
-    return std.mem.trim(u8, content, "\n\r\t ");
+    const trimmed = std.mem.trim(u8, content, "\n\r\t ");
+    return if (trimmed.len > 0) trimmed else null;
 }
 
 /// What the gzip trailer records about the uncompressed data.
@@ -350,7 +372,7 @@ fn buildPython(
 
     // Determine the number of CPU cores for the parallel build, leaving one
     // core free to keep the system responsive (fall back to 1 on failure).
-    const cores_to_use = if (std.Thread.getCpuCount()) |count| @max(count - 1, 1) else |_| 1;
+    const cores_to_use = if (std.Thread.getCpuCount()) |count| @max(count -| 1, 1) else |_| 1;
     const cpu_count = try ctx.arena.print("{d}", .{cores_to_use});
     const make_msg = try ctx.arena.print("Building Python (make -j {s})...", .{cpu_count});
 
@@ -428,6 +450,7 @@ pub fn install(ctx: Ctx, version: ?[]const u8, configure_opts: []const []const u
     const io = ctx.io;
     const a = ctx.arena;
     const python_version = version orelse default_version;
+    try requireValidVersion(io, python_version);
     const install_dir = try paths.zenvPath(
         a,
         ctx.env,
@@ -765,4 +788,23 @@ test "unpackTarGz extracts without the top directory and checks the gzip trailer
     const a = try dest.statFile(io, "configure", .{});
     const b = try dest.statFile(io, "README", .{});
     try testing.expectEqual(a.mtime, b.mtime);
+}
+
+test "isValidVersion accepts release versions and rejects traversal or URL characters" {
+    for ([_][]const u8{ "3.10.8", "3.12.1", "3.13.0rc2", "3.14.0a1", "3.12" }) |good| {
+        try testing.expect(isValidVersion(good));
+    }
+    for ([_][]const u8{
+        "",
+        "..",
+        "../3.12.0",
+        "3.12/../../evil",
+        "3.12.0?foo=bar",
+        "3.12.0#frag",
+        "3.12..0",
+        "3.12 0",
+        "python3",
+    }) |bad| {
+        try testing.expect(!isValidVersion(bad));
+    }
 }

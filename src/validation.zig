@@ -581,6 +581,18 @@ fn buildHook(
         }
     }
 
+    for (v.object.keys()) |key| {
+        if (std.mem.eql(u8, key, "script") or std.mem.eql(u8, key, "commands")) continue;
+        try addProblem(
+            allocator,
+            errors,
+            "In environment '{s}', '{s}.{s}' is not a recognized field (script, commands).",
+            .{ env_name, field, key },
+            "{s}.{s}.{s}",
+            .{ env_name, field, key },
+        );
+    }
+
     return hook;
 }
 
@@ -1062,10 +1074,18 @@ test "loadConfig: a non-string array item is rejected (strict; was silently skip
     }
 }
 
-test "loadConfig: an unknown environment field is rejected by the whitelist" {
+test "loadConfig: unknown fields in env, setup and activate are rejected by whitelists" {
     const a = testing.allocator;
     const content =
-        \\{ "base_dir": "z", "e": { "target_machines": ["*"], "bogus": 1 } }
+        \\{
+        \\  "base_dir": "z",
+        \\  "e": {
+        \\    "target_machines": ["*"],
+        \\    "bogus": 1,
+        \\    "setup": { "command": ["echo hi"] },
+        \\    "activate": { "scripts": "a.sh" }
+        \\  }
+        \\}
     ;
     var result = try loadConfig(a, content, null);
     switch (result) {
@@ -1075,11 +1095,13 @@ test "loadConfig: an unknown environment field is rejected by the whitelist" {
         },
         .errors => |*e| {
             defer freeErrors(a, e);
-            var found = false;
-            for (e.items) |it| {
-                if (std.mem.find(u8, it.message, "bogus") != null) found = true;
+            for ([_][]const u8{ "'bogus'", "'setup.command'", "'activate.scripts'" }) |needle| {
+                var found = false;
+                for (e.items) |it| {
+                    if (std.mem.find(u8, it.message, needle) != null) found = true;
+                }
+                try testing.expect(found);
             }
-            try testing.expect(found);
         },
     }
 }
