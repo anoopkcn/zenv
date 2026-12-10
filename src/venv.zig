@@ -129,11 +129,15 @@ fn linkNames(a: Allocator, info: *const Interpreter, exe_name: []const u8) ![]co
 /// The `pyvenv.cfg` contents. `home` is the base interpreter's directory,
 /// which is what the interpreter uses to find its standard library.
 /// `system_site` lets the venv import the base interpreter's packages.
+/// `image_id`, when set, records the container image identity the venv was
+/// built against so a replaced image recreates the venv even when Python keeps
+/// the same path inside it.
 fn pyvenvCfg(
     a: Allocator,
     info: *const Interpreter,
     zenv_version: []const u8,
     system_site: bool,
+    image_id: ?[]const u8,
 ) ![]u8 {
     return a.print(
         \\home = {s}
@@ -141,37 +145,26 @@ fn pyvenvCfg(
         \\version = {s}
         \\executable = {s}
         \\zenv = {s}
-        \\
+        \\{s}{s}{s}
     , .{
         std.Io.Dir.path.dirname(info.base_executable) orelse "/",
         system_site,
         info.version,
         info.real_executable,
         zenv_version,
+        if (image_id != null) "zenv-image = " else "",
+        image_id orelse "",
+        if (image_id != null) "\n" else "",
     });
 }
 
-/// Whether the venv's pyvenv.cfg lets it import the base interpreter's
-/// packages. False when the file is missing or unreadable.
-pub fn includesSystemSite(a: Allocator, io: Io, venv_dir: []const u8) bool {
-    const path = Io.Dir.path.join(a, &.{ venv_dir, "pyvenv.cfg" }) catch return false;
-    const text = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024)) catch return false;
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |line| {
-        const key, const value = std.mem.cutScalar(u8, line, '=') orelse continue;
-        if (!std.mem.eql(u8, std.mem.trim(u8, key, " \t\r"), "include-system-site-packages")) continue;
-        return std.ascii.eqlIgnoreCase(std.mem.trim(u8, value, " \t\r"), "true");
-    }
-    return false;
-}
-
-/// Creates the link unless something (even a dangling link) is already there.
 /// Keeps everything in `venv_dir` out of git.
 pub fn writeGitignore(a: Allocator, io: Io, venv_dir: []const u8) !void {
     const path = try Io.Dir.path.join(a, &.{ venv_dir, ".gitignore" });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "# Created by zenv\n*\n" });
 }
 
+/// Creates the link unless something (even a dangling link) is already there.
 fn symlinkIfMissing(io: Io, target: []const u8, link_path: []const u8, is_dir: bool) !void {
     Io.Dir.cwd().symLink(
         io,
@@ -215,7 +208,7 @@ pub fn create(
 ) !void {
     if (!Io.Dir.path.isAbsolute(venv_dir)) return error.VenvPathNotAbsolute;
     const info = try query(a, io, python, venv_dir, env);
-    return createFrom(a, io, &info, venv_dir, system_site);
+    return createFrom(a, io, &info, venv_dir, system_site, null);
 }
 
 /// Creates the venv at `venv_dir` (absolute) for the interpreter `info`
@@ -223,33 +216,34 @@ pub fn create(
 /// exist on this host: a container env's lives in its image, and the links to
 /// it resolve only there. Idempotent: existing links are kept, pyvenv.cfg and
 /// the shims are rewritten. `system_site` lets the venv import the
-/// interpreter's own packages. Allocates with `a` (use an arena).
+/// interpreter's own packages. `image_id`, when set, is recorded in pyvenv.cfg
+/// as `zenv-image`. Allocates with `a` (use an arena).
 pub fn createFrom(
     a: Allocator,
     io: Io,
     info: *const Interpreter,
     venv_dir: []const u8,
     system_site: bool,
+    image_id: ?[]const u8,
 ) !void {
     const cwd = Io.Dir.cwd();
     const join = Io.Dir.path.join;
     if (!Io.Dir.path.isAbsolute(venv_dir)) return error.VenvPathNotAbsolute;
     try cwd.createDirPath(io, venv_dir);
 
-    // `venv` creates a plain include/ whatever the scheme says.
+    // `venv` creates a plain include/ whatever the scheme says. Create lib and
+    // lib64 -> lib BEFORE platlib, because on RHEL/Fedora/Rocky/SUSE platlib
+    // lies under lib64/ and createDirPath would otherwise make lib64 a real
+    // directory, splitting pure and platform packages.
     const include = try join(a, &.{ venv_dir, "include" });
-    for ([_][]const u8{
-        info.scripts,
-        info.purelib,
-        info.platlib,
-        include,
-    }) |dir| try cwd.createDirPath(
-        io,
-        dir,
-    );
+    for ([_][]const u8{ info.scripts, info.purelib, include }) |dir| {
+        try cwd.createDirPath(io, dir);
+    }
     if (info.lib64_link) {
+        try cwd.createDirPath(io, try join(a, &.{ venv_dir, "lib" }));
         try symlinkIfMissing(io, "lib", try join(a, &.{ venv_dir, "lib64" }), true);
     }
+    try cwd.createDirPath(io, info.platlib);
 
     // bin/<exe> -> base interpreter; python, python3, python3.X -> <exe>.
     const exe_name = Io.Dir.path.basename(info.base_executable);
@@ -267,7 +261,7 @@ pub fn createFrom(
         io,
         .{
             .sub_path = try join(a, &.{ venv_dir, "pyvenv.cfg" }),
-            .data = try pyvenvCfg(a, info, options.version, system_site),
+            .data = try pyvenvCfg(a, info, options.version, system_site, image_id),
         },
     );
     try writeGitignore(a, io, venv_dir);
@@ -281,17 +275,25 @@ pub fn createFrom(
 }
 
 /// Fields extracted from a pyvenv.cfg body. Slices point INTO the input.
-const PyvenvFields = struct { version: ?[]const u8, path: ?[]const u8, executable: ?[]const u8 = null };
+pub const Cfg = struct {
+    version: ?[]const u8 = null,
+    path: ?[]const u8 = null,
+    executable: ?[]const u8 = null,
+    image_id: ?[]const u8 = null,
+    system_site: bool = false,
+};
 
 /// Pure parser for pyvenv.cfg contents. `version` is the `version =` value.
 /// `path` is the best-available interpreter path across Python versions:
 /// `executable =` (3.11+) -> first token of `command =` (3.x, incl. zenv's
 /// default 3.10) -> `home =` (the bin dir). Returns nulls when absent.
-fn parsePyvenvCfg(content: []const u8) PyvenvFields {
+fn parsePyvenvCfg(content: []const u8) Cfg {
     var version: ?[]const u8 = null;
     var executable: ?[]const u8 = null;
     var home: ?[]const u8 = null;
     var command: ?[]const u8 = null;
+    var image_id: ?[]const u8 = null;
+    var system_site = false;
 
     var lines = std.mem.splitScalar(u8, content, '\n');
     while (lines.next()) |line| {
@@ -306,6 +308,10 @@ fn parsePyvenvCfg(content: []const u8) PyvenvFields {
             home = val;
         } else if (std.mem.eql(u8, key, "command")) {
             command = val;
+        } else if (std.mem.eql(u8, key, "zenv-image")) {
+            image_id = val;
+        } else if (std.mem.eql(u8, key, "include-system-site-packages")) {
+            system_site = std.ascii.eqlIgnoreCase(val, "true");
         }
     }
 
@@ -318,20 +324,21 @@ fn parsePyvenvCfg(content: []const u8) PyvenvFields {
     }
     if (path == null) path = home;
 
-    return .{ .version = version, .path = path, .executable = executable };
+    return .{
+        .version = version,
+        .path = path,
+        .executable = executable,
+        .image_id = image_id,
+        .system_site = system_site,
+    };
 }
 
-/// The `executable =` of <venv_path>/pyvenv.cfg: the resolved interpreter the
-/// venv was made from (`create` writes it). Null when the file or the key is
-/// missing. Caller owns the result.
-pub fn readExecutable(allocator: Allocator, io: Io, venv_path: []const u8) !?[]u8 {
-    const cfg_path = try Io.Dir.path.join(allocator, &.{ venv_path, "pyvenv.cfg" });
-    defer allocator.free(cfg_path);
-    const content = Io.Dir.cwd().readFileAlloc(io, cfg_path, allocator, .limited(64 * 1024)) catch
-        return null;
-    defer allocator.free(content);
-    const executable = parsePyvenvCfg(content).executable orelse return null;
-    return try allocator.dupe(u8, executable);
+/// Reads and parses `<venv_path>/pyvenv.cfg` into `a` (use an arena).
+/// Returns default empty fields when the file is missing or unreadable.
+pub fn readCfg(a: Allocator, io: Io, venv_path: []const u8) !Cfg {
+    const cfg_path = try Io.Dir.path.join(a, &.{ venv_path, "pyvenv.cfg" });
+    const content = Io.Dir.cwd().readFileAlloc(io, cfg_path, a, .limited(64 * 1024)) catch return .{};
+    return parsePyvenvCfg(content);
 }
 
 /// Reads <venv_path>/pyvenv.cfg and returns the Python that built the venv: its
@@ -402,7 +409,7 @@ test "pyvenvCfg points home at the base interpreter's directory" {
     defer arena.deinit();
     const a = arena.allocator();
     const info = try parseQuery(a, sample);
-    const cfg = try pyvenvCfg(a, &info, "1.2.3", false);
+    const cfg = try pyvenvCfg(a, &info, "1.2.3", false, null);
     try testing.expectEqualStrings(
         \\home = /opt/py/bin
         \\include-system-site-packages = false
@@ -411,32 +418,46 @@ test "pyvenvCfg points home at the base interpreter's directory" {
         \\zenv = 1.2.3
         \\
     , cfg);
-    const shared = try pyvenvCfg(a, &info, "1.2.3", true);
+    const shared = try pyvenvCfg(a, &info, "1.2.3", true, "sha256:abc");
     try testing.expect(std.mem.find(u8, shared, "include-system-site-packages = true\n") != null);
+    try testing.expect(std.mem.find(u8, shared, "zenv-image = sha256:abc\n") != null);
 }
 
-test "includesSystemSite reads pyvenv.cfg" {
+test "createFrom symlinks lib64 to lib before creating platlib and records zenv-image" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const io = testing.io;
     const cwd = Io.Dir.cwd();
-    const root = ".zig-cache/tmp/zenv-system-site-test";
+    const cache = try cwd.realPathFileAlloc(io, ".zig-cache", a);
+    const root = try Io.Dir.path.join(a, &.{ cache, "tmp", "zenv-venv-lib64-test" });
     cwd.deleteTree(io, root) catch {};
     defer cwd.deleteTree(io, root) catch {};
-    try cwd.createDirPath(io, root);
 
-    try testing.expect(!includesSystemSite(a, io, root));
-    try cwd.writeFile(io, .{
-        .sub_path = root ++ "/pyvenv.cfg",
-        .data = "home = /usr/bin\ninclude-system-site-packages = True\n",
-    });
-    try testing.expect(includesSystemSite(a, io, root));
-    try cwd.writeFile(io, .{
-        .sub_path = root ++ "/pyvenv.cfg",
-        .data = "include-system-site-packages = false\n",
-    });
-    try testing.expect(!includesSystemSite(a, io, root));
+    const info: Interpreter = .{
+        .major = 3,
+        .minor = 12,
+        .version = "3.12.4",
+        .abiflags = "",
+        .base_executable = "/opt/py/bin/python3.12",
+        .real_executable = "/opt/py/bin/python3.12",
+        .lib64_link = true,
+        .scripts = try Io.Dir.path.join(a, &.{ root, "bin" }),
+        .purelib = try Io.Dir.path.join(a, &.{ root, "lib", "python3.12", "site-packages" }),
+        .platlib = try Io.Dir.path.join(a, &.{ root, "lib64", "python3.12", "site-packages" }),
+    };
+    try createFrom(a, io, &info, root, true, "sha256:deadbeef");
+
+    var link_buf: [64]u8 = undefined;
+    const target_len = try cwd.readLink(io, try Io.Dir.path.join(a, &.{ root, "lib64" }), &link_buf);
+    try testing.expectEqualStrings("lib", link_buf[0..target_len]);
+    const pure_real = try cwd.realPathFileAlloc(io, info.purelib, a);
+    const plat_real = try cwd.realPathFileAlloc(io, info.platlib, a);
+    try testing.expectEqualStrings(pure_real, plat_real);
+    const cfg = try readCfg(a, io, root);
+    try testing.expect(cfg.system_site);
+    try testing.expectEqualStrings("sha256:deadbeef", cfg.image_id.?);
+    try testing.expectEqualStrings("/opt/py/bin/python3.12", cfg.executable.?);
 }
 
 test "writeShims quote the venv path for each shell" {

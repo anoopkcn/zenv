@@ -600,8 +600,15 @@ pub fn handleSetup(ctx: Ctx, registry: *Registry, args: []const []const u8) !voi
     // Guard here, before any logging or directory creation.
     try refuseEnvDirOverlap(ctx, env_dir_path, setup_cwd, "set up");
 
-    // The env directory holds the setup log, so it is created first.
+    // The env directory holds the setup lock and log, so it is created first.
+    // The exclusive lock serializes concurrent `zenv setup` and auto-setup
+    // runs targeting the same environment.
     try Io.Dir.cwd().createDirPath(io, env_dir_path);
+    const lock_path = try Io.Dir.path.join(allocator, &.{ env_dir_path, ".zenv.lock" });
+    defer allocator.free(lock_path);
+    const lock_file = try Io.Dir.cwd().createFile(io, lock_path, .{ .truncate = false, .lock = .exclusive });
+    defer lock_file.close(io);
+
     const log_path = try Io.Dir.path.join(allocator, &.{ env_dir_path, "zenv_setup.log" });
     defer allocator.free(log_path);
 

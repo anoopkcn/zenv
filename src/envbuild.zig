@@ -64,6 +64,11 @@ pub const Options = struct {
 /// interpreter and lets the venv see the image's packages.
 const Box = struct {
     img: container.Image,
+    /// Absolute venv directory on the host (bound into the image at the same path).
+    venv_dir: []const u8,
+    /// Image identity recorded in pyvenv.cfg (`zenv-image`), so a replaced
+    /// image recreates the venv even when Python keeps the same path inside it.
+    image_id: []const u8,
     /// Host paths bound into the image for every step.
     paths: []const []const u8,
     /// What the runtime itself is started with (`container.hostEnv`).
@@ -190,7 +195,14 @@ pub fn run(c: Ctx, options: Options) !void {
         rp,
     );
 
-    try ensureVenv(c, opts.venv_dir, chosen, &env, if (image_python) |*i| i else null);
+    try ensureVenv(
+        c,
+        opts.venv_dir,
+        chosen,
+        &env,
+        if (image_python) |*i| i else null,
+        if (opts.box) |b| b.image_id else null,
+    );
 
     // Activate for everything below.
     const venv_python = try join(a, &.{ opts.venv_dir, "bin", "python" });
@@ -351,6 +363,8 @@ fn openBox(c: Ctx, opts: Options, ct: *const config.Container, uv_cache: ?[]cons
     }
     var box: Box = .{
         .img = img,
+        .venv_dir = opts.venv_dir,
+        .image_id = (try container.fingerprint(a, c.io, img.runtime, img.image)) orelse img.image,
         .paths = paths.items,
         .host_env = try container.hostEnv(a, c.env),
         .env = undefined,
@@ -481,25 +495,58 @@ fn banner(c: Ctx, what: []const u8) void {
 }
 
 /// What to start on the host so that `argv` runs in `env` from `cwd`.
-const Placed = struct { argv: []const []const u8, env: *const Map, cwd: ?[]const u8 };
+const Placed = struct {
+    argv: []const []const u8,
+    env: *const Map,
+    cwd: ?[]const u8,
+    /// Temporary mode-0600 env file created for a container step, deleted after
+    /// the child exits.
+    env_file: ?[]const u8 = null,
+
+    fn cleanup(self: Placed, io: Io) void {
+        if (self.env_file) |p| Io.Dir.cwd().deleteFile(io, p) catch {};
+    }
+};
+
+/// Container step runner: clears inherited vars via `env -i`, sources the
+/// private env file (`$1`), shifts it off, and execs the real command (`$@`).
+const container_env_runner = ". \"$1\" && shift && exec \"$@\"";
 
 /// Where a setup child runs: `argv` itself on the host, or, for a container
-/// build, the runtime that starts it in the image. There `env -i` sets all of
-/// `env`, so the child's environment does not depend on what the runtime
-/// passes through from the host.
+/// build, the runtime that starts it in the image. There `env -i` clears
+/// whatever the runtime passed through and `/bin/sh` sources a mode-0600 file
+/// holding `env`, keeping values out of `argv` (`ps`) and below `ARG_MAX`.
 fn place(c: Ctx, box: ?*const Box, argv: []const []const u8, env: *const Map, cwd: ?[]const u8) !Placed {
     const b = box orelse return .{ .argv = argv, .env = env, .cwd = cwd };
     const a = c.arena;
-    var inner: std.ArrayList([]const u8) = .empty;
-    try inner.appendSlice(a, &.{ "env", "-i" });
+    var nonce: [8]u8 = undefined;
+    c.io.random(&nonce);
+    const env_file = try Io.Dir.path.join(
+        a,
+        &.{ b.venv_dir, try a.print(".zenv_step_env_{s}.sh", .{&std.fmt.bytesToHex(nonce, .lower)}) },
+    );
+    var buf: Io.Writer.Allocating = .init(a);
     for (env.keys()) |name| {
-        try inner.append(a, try std.fmt.allocPrint(a, "{s}={s}", .{ name, env.get(name).? }));
+        if (!envspec.isIdentifier(name)) continue;
+        try buf.writer.print("export {s}='{f}'\n", .{ name, shell.sq(env.get(name).?) });
     }
+    try Io.Dir.cwd().writeFile(c.io, .{
+        .sub_path = env_file,
+        .data = buf.written(),
+        .flags = .{ .exclusive = true, .permissions = .fromMode(0o600) },
+    });
+    errdefer Io.Dir.cwd().deleteFile(c.io, env_file) catch {};
+
+    var inner: std.ArrayList([]const u8) = .empty;
+    try inner.appendSlice(a, &.{
+        "env", "-i", "/bin/sh", "-c", container_env_runner, "zenv", env_file,
+    });
     try inner.appendSlice(a, argv);
     return .{
         .argv = try container.hostArgv(a, c.io, b.img, .{ .paths = b.paths, .cwd = cwd, .argv = inner.items }),
         .env = &b.host_env,
         .cwd = null,
+        .env_file = env_file,
     };
 }
 
@@ -515,6 +562,7 @@ fn runStep(
     cwd: ?[]const u8,
 ) !runtime.Term {
     const p = try place(c, box, argv, env, cwd);
+    defer p.cleanup(c.io);
     return runHere(c, p.argv, p.env, p.cwd);
 }
 
@@ -604,8 +652,11 @@ fn waitChild(
 fn capture(c: Ctx, box: ?*const Box, argv: []const []const u8, env: ?*const Map) ?[]const u8 {
     var run_argv = argv;
     var run_env = env;
+    var placed: ?Placed = null;
+    defer if (placed) |p| p.cleanup(c.io);
     if (box != null) {
         const p = place(c, box, argv, env orelse return null, null) catch return null;
+        placed = p;
         // The runtime is found on the host's PATH, which may not be zenv's own.
         const exe = (findExecutable(c, p.argv[0], p.env.get("PATH")) catch null) orelse return null;
         const full = c.arena.dupe([]const u8, p.argv) catch return null;
@@ -1272,14 +1323,20 @@ fn venvUsable(c: Ctx, venv_dir: []const u8, in_image: bool) !bool {
         runtime.isFile(c.io, try join(c.arena, &.{ venv_dir, "bin", "activate" }));
 }
 
-/// Whether setup keeps the existing venv: it works and was made from the
+/// Whether setup keeps the existing venv: it works, matches whether it runs in
+/// a container image (and the same image identity), and was made from the
 /// interpreter `chosen` resolves to (pyvenv.cfg `executable`, the realpath).
-/// A venv of another interpreter, after `fallback_python`, the Python module
-/// or the image changed, is made again. A venv without the record, or a
-/// chosen interpreter that cannot be resolved, is kept.
-fn keepsVenv(c: Ctx, venv_dir: []const u8, chosen: Chosen) !bool {
-    if (!try venvUsable(c, venv_dir, chosen.source == .image)) return false;
-    const made_from = try venv.readExecutable(c.arena, c.io, venv_dir) orelse return true;
+/// A venv of another interpreter, another container image, or switched between
+/// host and container is made again.
+fn keepsVenv(c: Ctx, venv_dir: []const u8, chosen: Chosen, image_id: ?[]const u8) !bool {
+    const in_image = image_id != null;
+    if (!try venvUsable(c, venv_dir, in_image)) return false;
+    const cfg = try venv.readCfg(c.arena, c.io, venv_dir);
+    if (cfg.system_site != in_image) return false;
+    if (image_id) |want_img| {
+        if (!std.mem.eql(u8, cfg.image_id orelse "", want_img)) return false;
+    }
+    const made_from = cfg.executable orelse return true;
     const want = chosen.real orelse
         (Io.Dir.cwd().realPathFileAlloc(c.io, chosen.path, c.arena) catch return true);
     return std.mem.eql(u8, made_from, want);
@@ -1288,28 +1345,25 @@ fn keepsVenv(c: Ctx, venv_dir: []const u8, chosen: Chosen) !bool {
 /// Keeps a working venv of the chosen interpreter (`keepsVenv`); otherwise
 /// clears any old or partial one and creates it. `image_python` is the
 /// interpreter of a container build, as described in the image: its venv
-/// imports the image's packages too. A kept venv that differs in that gets
-/// its pyvenv.cfg rewritten.
+/// imports the image's packages too.
 fn ensureVenv(
     c: Ctx,
     venv_dir: []const u8,
     chosen: Chosen,
     env: *const Map,
     image_python: ?*const venv.Interpreter,
+    image_id: ?[]const u8,
 ) !void {
     const system_site = image_python != null;
-    if (try keepsVenv(c, venv_dir, chosen)) {
+    if (try keepsVenv(c, venv_dir, chosen, image_id)) {
         info(c, "Using existing valid virtual environment {s}.", .{venv_dir});
-        if (venv.includesSystemSite(c.arena, c.io, venv_dir) == system_site) return;
-        makeVenv(c, venv_dir, chosen, env, image_python) catch |err|
-            return fail(c, "Failed to update the virtual environment: {t}", .{err});
         return;
     }
 
     if (try venvUsable(c, venv_dir, system_site)) {
         info(
             c,
-            "Existing venv {s} was made with another Python; recreating it with {s} ({s}).",
+            "Existing venv {s} was made with another Python or image; recreating it with {s} ({s}).",
             .{ venv_dir, chosen.description, chosen.path },
         );
         try clearVenv(c, venv_dir);
@@ -1329,7 +1383,7 @@ fn ensureVenv(
         "Creating virtual environment in {s} using {s} ({s})...",
         .{ venv_dir, chosen.description, chosen.path },
     );
-    makeVenv(c, venv_dir, chosen, env, image_python) catch |err|
+    makeVenv(c, venv_dir, chosen, env, image_python, image_id) catch |err|
         return fail(c, "Failed to create the virtual environment: {t}", .{err});
 }
 
@@ -1339,8 +1393,9 @@ fn makeVenv(
     chosen: Chosen,
     env: *const Map,
     image_python: ?*const venv.Interpreter,
+    image_id: ?[]const u8,
 ) !void {
-    if (image_python) |i| return venv.createFrom(c.arena, c.io, i, venv_dir, true);
+    if (image_python) |i| return venv.createFrom(c.arena, c.io, i, venv_dir, true, image_id);
     return venv.create(c.arena, c.io, chosen.path, venv_dir, env, false);
 }
 
@@ -1372,7 +1427,7 @@ fn checkRequiresPython(
 ) !void {
     const a = c.arena;
     const io = c.io;
-    const kept = try keepsVenv(c, opts.venv_dir, chosen);
+    const kept = try keepsVenv(c, opts.venv_dir, chosen, if (opts.box) |b| b.image_id else null);
     const interpreter = if (kept) try Io.Dir.path.join(
         a,
         &.{ opts.venv_dir, "bin", "python" },
@@ -2403,6 +2458,7 @@ test "place wraps a container step in the runtime and sets the whole environment
     var env = Map.init(a);
     try env.put("PATH", "/venv/bin:/usr/local/bin");
     try env.put("VIRTUAL_ENV", "/venv");
+    try env.put("API_TOKEN", "it's-secret");
 
     // On the host a step is started as given.
     const local = try place(c, null, &.{ "python", "-V" }, &env, "/proj");
@@ -2410,22 +2466,43 @@ test "place wraps a container step in the runtime and sets the whole environment
     try testing.expect(local.env == &env);
     try testing.expectEqualStrings("/proj", local.cwd.?);
 
+    const io = testing.io;
+    const cwd = Io.Dir.cwd();
+    const cache = try cwd.realPathFileAlloc(io, ".zig-cache", a);
+    const root = try Io.Dir.path.join(a, &.{ cache, "tmp", "zenv-place-test" });
+    cwd.deleteTree(io, root) catch {};
+    defer cwd.deleteTree(io, root) catch {};
+    try cwd.createDirPath(io, root);
+
     const box: Box = .{
         .img = .{ .runtime = .docker, .image = "py:3" },
+        .venv_dir = root,
+        .image_id = "sha256:1",
         .paths = &.{},
         .host_env = host,
         .env = env,
         .python = "/usr/local/bin/python3",
     };
     const inside = try place(c, &box, &.{ "python", "-V" }, &env, "/proj");
+    defer inside.cleanup(io);
+    const env_file = inside.env_file.?;
     const want = [_][]const u8{
-        "docker", "run", "--rm", "--init",                        "--entrypoint",      "",       "-w", "/proj",
-        "py:3",   "env", "-i",   "PATH=/venv/bin:/usr/local/bin", "VIRTUAL_ENV=/venv", "python", "-V",
+        "docker", "run",                "--rm", "--init", "--entrypoint", "",
+        "-w",     "/proj",              "py:3", "env",    "-i",           "/bin/sh",
+        "-c",     container_env_runner, "zenv", env_file, "python",       "-V",
     };
     try testing.expectEqual(want.len, inside.argv.len);
     for (want, inside.argv) |w, g| try testing.expectEqualStrings(w, g);
     try testing.expect(inside.env == &box.host_env);
     try testing.expect(inside.cwd == null);
+
+    // Env values live in a 0600 file rather than argv, and cleanup removes it.
+    const st = try cwd.statFile(io, env_file, .{});
+    try testing.expectEqual(@as(std.posix.mode_t, 0o600), st.permissions.toMode() & 0o777);
+    const content = try cwd.readFileAlloc(io, env_file, a, .limited(4096));
+    try testing.expect(std.mem.find(u8, content, "export API_TOKEN='it'\\''s-secret'\n") != null);
+    inside.cleanup(io);
+    try testing.expect(!runtime.exists(io, env_file));
 }
 
 test "constraintLines pins provided packages and skips versions uv would reject" {
@@ -2642,4 +2719,49 @@ test "addedPath and inPathList: only directories the modules put on PATH" {
     try std.testing.expect(inPathList("/sw/tail/bin/", added));
     try std.testing.expect(!inPathList("/usr/bin", added));
     try std.testing.expect(!inPathList("/usr/bin", ""));
+}
+
+test "keepsVenv rejects container image updates and host-to-container switches" {
+    const test_support = @import("test_support.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    const cwd = Io.Dir.cwd();
+    const cache = try cwd.realPathFileAlloc(io, ".zig-cache", a);
+    const root = try Io.Dir.path.join(a, &.{ cache, "tmp", "zenv-keepsvenv-test" });
+    cwd.deleteTree(io, root) catch {};
+    defer cwd.deleteTree(io, root) catch {};
+
+    const info_v: venv.Interpreter = .{
+        .major = 3,
+        .minor = 12,
+        .version = "3.12.4",
+        .abiflags = "",
+        .base_executable = "/usr/bin/python3.12",
+        .real_executable = "/usr/bin/python3.12",
+        .lib64_link = false,
+        .scripts = try Io.Dir.path.join(a, &.{ root, "bin" }),
+        .purelib = try Io.Dir.path.join(a, &.{ root, "lib", "python3.12", "site-packages" }),
+        .platlib = try Io.Dir.path.join(a, &.{ root, "lib", "python3.12", "site-packages" }),
+    };
+    try venv.createFrom(a, io, &info_v, root, true, "sha256:old-image");
+    const c = test_support.ctx(a, &test_support.no_env);
+    const chosen: Chosen = .{
+        .path = "/usr/bin/python3.12",
+        .real = "/usr/bin/python3.12",
+        .description = "container Python",
+        .source = .image,
+    };
+
+    try testing.expect(try keepsVenv(c, root, chosen, "sha256:old-image"));
+    // Updated image with same Python path must not keep the old venv.
+    try testing.expect(!try keepsVenv(c, root, chosen, "sha256:new-image"));
+    // Switching from container to host must not keep the container venv.
+    try testing.expect(!try keepsVenv(c, root, .{
+        .path = "/usr/bin/python3.12",
+        .real = "/usr/bin/python3.12",
+        .description = "system Python",
+        .source = .system,
+    }, null));
 }
