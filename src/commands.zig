@@ -23,7 +23,6 @@ const output = @import("output.zig");
 const runtime = @import("runtime.zig");
 const envspec = @import("envspec.zig");
 const activation = @import("activation.zig");
-const container = @import("container.zig");
 const venv = @import("venv.zig");
 const hook = @import("hook.zig");
 const launch = @import("launch.zig");
@@ -252,15 +251,18 @@ test "initConfigJson writes every key in order and escapes user text" {
 const InitOutcome = enum { created, added, exists };
 
 /// The PYTHONPYCACHEPREFIX `zenv init` writes for a new env: `chosen`
-/// ($ZENV_PYCACHE_DIR) when the user set one, made absolute, else `pycache`
-/// in `base_dir` next to the env directories. A relative `base_dir` is
-/// written with `${ZENV_PROJECT_DIR}`, so the value holds for every clone.
-fn pycachePrefix(a: Allocator, chosen: ?[]const u8, base_dir: []const u8) ![]const u8 {
+/// ($ZENV_PYCACHE_DIR) when the user set one, made absolute against cwd, else
+/// `pycache` in `base_dir` next to the env directories. A relative `base_dir`
+/// is written with `${ZENV_PROJECT_DIR}`, so the value holds for every clone.
+fn pycachePrefix(a: Allocator, io: Io, chosen: ?[]const u8, base_dir: []const u8) ![]const u8 {
     if (chosen) |dir| if (dir.len > 0) {
-        return if (Io.Dir.path.isAbsolute(dir)) dir else Io.Dir.path.resolve(a, &.{dir});
+        if (Io.Dir.path.isAbsolute(dir)) return dir;
+        const cwd = try Io.Dir.cwd().realPathFileAlloc(io, ".", a);
+        return Io.Dir.path.resolve(a, &.{ cwd, dir });
     };
     if (Io.Dir.path.isAbsolute(base_dir)) return Io.Dir.path.join(a, &.{ base_dir, "pycache" });
     const rel = std.mem.trimEnd(u8, std.mem.cutPrefix(u8, base_dir, "./") orelse base_dir, "/");
+    if (rel.len == 0 or std.mem.eql(u8, rel, ".")) return "${ZENV_PROJECT_DIR}/pycache";
     return std.fmt.allocPrint(a, "${{ZENV_PROJECT_DIR}}/{s}/pycache", .{rel});
 }
 
@@ -268,11 +270,16 @@ test "pycachePrefix: ZENV_PYCACHE_DIR, else pycache in base_dir" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    const io = std.testing.io;
     const eq = std.testing.expectEqualStrings;
-    try eq("${ZENV_PROJECT_DIR}/.zenv/pycache", try pycachePrefix(a, null, ".zenv"));
-    try eq("${ZENV_PROJECT_DIR}/envs/pycache", try pycachePrefix(a, "", "./envs/"));
-    try eq("/scratch/envs/pycache", try pycachePrefix(a, null, "/scratch/envs"));
-    try eq("/scratch/me/pycache", try pycachePrefix(a, "/scratch/me/pycache", ".zenv"));
+    try eq("${ZENV_PROJECT_DIR}/.zenv/pycache", try pycachePrefix(a, io, null, ".zenv"));
+    try eq("${ZENV_PROJECT_DIR}/envs/pycache", try pycachePrefix(a, io, "", "./envs/"));
+    try eq("${ZENV_PROJECT_DIR}/pycache", try pycachePrefix(a, io, null, "./"));
+    try eq("/scratch/envs/pycache", try pycachePrefix(a, io, null, "/scratch/envs"));
+    try eq("/scratch/me/pycache", try pycachePrefix(a, io, "/scratch/me/pycache", ".zenv"));
+    const rel = try pycachePrefix(a, io, "my-pycache", ".zenv");
+    try std.testing.expect(Io.Dir.path.isAbsolute(rel));
+    try std.testing.expect(std.mem.endsWith(u8, rel, "/my-pycache"));
 }
 
 /// Defines environment `env_name` in ./zenv.json: writes a new file, or adds
@@ -315,7 +322,7 @@ fn initConfig(
         file.project.base_dir
     else |_|
         ".zenv";
-    const pycache = try pycachePrefix(a, ctx.getEnv("ZENV_PYCACHE_DIR"), base_dir);
+    const pycache = try pycachePrefix(a, io, ctx.getEnv("ZENV_PYCACHE_DIR"), base_dir);
     const template = try initConfigJson(a, env_name, desc, dependency_file, with_python, pycache);
 
     // Creating the file is the existence check: no window for another zenv
@@ -2215,23 +2222,28 @@ pub fn handleClean(
     );
     total.add(in_env);
 
-    // The env's part of a bytecode directory that other envs may share. The
-    // env directory usually lies in the project, whose mirror then holds it.
+    // The env's part of a bytecode directory that other envs may share.
+    // Without `--project`, sweep only this env's mirror so the project's
+    // sources and sibling envs keep theirs. With `--project`, also sweep the
+    // project's mirror while skipping the sibling-env base directory.
     const prefix = bytecodePrefix(ctx, env_dir);
     if (prefix) |dir| {
         var in_cache: clean.Found = .{};
-        const mirrored: []const []const u8 = if (container.covered(&.{entry.project_dir}, env_dir))
-            &.{entry.project_dir}
-        else
-            &.{ entry.project_dir, env_dir };
-        for (mirrored) |source| {
-            const mirror = try clean.mirrorOf(a, dir, source) orelse continue;
-            in_cache.add(try clean.sweepMirror(a, io, mirror, dry_run));
-            if (!dry_run) clean.pruneEmptyParents(io, mirror, dir);
+        if (try clean.mirrorOf(a, dir, env_dir)) |env_mirror| {
+            in_cache.add(try clean.sweepMirror(a, io, env_mirror, &.{}, dry_run));
+            if (!dry_run) clean.pruneEmptyParents(io, env_mirror, dir);
+        }
+        if (project) {
+            const base = Io.Dir.path.dirname(env_dir) orelse env_dir;
+            const skip: []const []const u8 = if (try clean.mirrorOf(a, dir, base)) |m| &.{m} else &.{};
+            if (try clean.mirrorOf(a, dir, entry.project_dir)) |proj_mirror| {
+                in_cache.add(try clean.sweepMirror(a, io, proj_mirror, skip, dry_run));
+                if (!dry_run) clean.pruneEmptyParents(io, proj_mirror, dir);
+            }
         }
         if (in_cache.files > 0) output.print(
             io,
-            "{s} {d} file(s) of this project from the bytecode directory {s}",
+            "{s} {d} file(s) from the bytecode directory {s}",
             .{ verb, in_cache.files, dir },
         );
         total.add(in_cache);
@@ -2295,7 +2307,7 @@ fn hintBytecodeDir(ctx: Ctx, entry: *const Registry.Entry) !void {
     output.print(
         io,
         "  \"PYTHONPYCACHEPREFIX\": \"{s}\"",
-        .{try pycachePrefix(a, ctx.getEnv("ZENV_PYCACHE_DIR"), base_dir)},
+        .{try pycachePrefix(a, io, ctx.getEnv("ZENV_PYCACHE_DIR"), base_dir)},
     );
 }
 

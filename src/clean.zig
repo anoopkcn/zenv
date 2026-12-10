@@ -84,10 +84,17 @@ pub fn mirrorOf(a: Allocator, prefix: []const u8, source_dir: []const u8) !?[]co
 
 /// Removes the `.pyc` files under `root`, a mirror inside a bytecode prefix,
 /// and the directories that become empty, `root` included; or only counts
-/// the files for `dry_run`. Other files stay, so a prefix that was pointed at
-/// a directory with other content loses nothing but bytecode. Symlinks are
-/// not followed. A missing `root` finds nothing.
-pub fn sweepMirror(a: Allocator, io: Io, root: []const u8, dry_run: bool) !Found {
+/// the files for `dry_run`. Directories in `skip` (absolute paths) are left
+/// alone. Other files stay, so a prefix that was pointed at a directory with
+/// other content loses nothing but bytecode. Symlinks are not followed. A
+/// missing `root` finds nothing.
+pub fn sweepMirror(
+    a: Allocator,
+    io: Io,
+    root: []const u8,
+    skip: []const []const u8,
+    dry_run: bool,
+) !Found {
     var found: Found = .{};
     {
         var dir = Dir.cwd().openDir(io, root, .{ .iterate = true }) catch return found;
@@ -98,7 +105,8 @@ pub fn sweepMirror(a: Allocator, io: Io, root: []const u8, dry_run: bool) !Found
             if (kind == .directory) {
                 const path = try Dir.path.join(a, &.{ root, entry.name });
                 defer a.free(path);
-                found.add(try sweepMirror(a, io, path, dry_run));
+                if (isOneOf(path, skip)) continue;
+                found.add(try sweepMirror(a, io, path, skip, dry_run));
             } else if (kind == .file and std.mem.endsWith(u8, entry.name, ".pyc")) {
                 found.files += 1;
                 if (!dry_run) dir.deleteFile(io, entry.name) catch {
@@ -116,6 +124,7 @@ pub fn sweepMirror(a: Allocator, io: Io, root: []const u8, dry_run: bool) !Found
 /// including `stop`: what leads to a mirror that `sweepMirror` removed.
 pub fn pruneEmptyParents(io: Io, path: []const u8, stop: []const u8) void {
     const top = std.mem.trimEnd(u8, stop, "/");
+    if (top.len == 0) return;
     var dir = Dir.path.dirname(path) orelse return;
     while (dir.len > top.len and std.mem.startsWith(u8, dir, top) and dir[top.len] == '/') {
         // Fails for a directory that holds something, which ends the walk.
@@ -214,28 +223,31 @@ test "sweepMirror removes .pyc files and emptied directories, keeps other files"
     try touch(io, root ++ "/p/proj/a.cpython-313.pyc");
     try touch(io, root ++ "/p/proj/pkg/b.cpython-313.pyc");
     try touch(io, root ++ "/p/proj/keep/notes.txt");
+    try touch(io, root ++ "/p/proj/.zenv/sibling/s.cpython-313.pyc");
     try touch(io, root ++ "/p/other/c.cpython-313.pyc");
 
-    const dry = try sweepMirror(a, io, root ++ "/p/proj", true);
+    const skip = [_][]const u8{root ++ "/p/proj/.zenv"};
+    const dry = try sweepMirror(a, io, root ++ "/p/proj", &skip, true);
     try testing.expectEqual(@as(usize, 2), dry.files);
     try testing.expect(runtime.exists(io, root ++ "/p/proj/a.cpython-313.pyc"));
 
-    const done = try sweepMirror(a, io, root ++ "/p/proj", false);
+    const done = try sweepMirror(a, io, root ++ "/p/proj", &skip, false);
     try testing.expectEqual(@as(usize, 2), done.files);
     try testing.expectEqual(@as(usize, 0), done.failed);
     try testing.expect(!runtime.exists(io, root ++ "/p/proj/pkg"));
     try testing.expect(runtime.exists(io, root ++ "/p/proj/keep/notes.txt"));
+    try testing.expect(runtime.exists(io, root ++ "/p/proj/.zenv/sibling/s.cpython-313.pyc"));
     // Another project's part of the prefix is untouched.
     try testing.expect(runtime.exists(io, root ++ "/p/other/c.cpython-313.pyc"));
 
-    const all = try sweepMirror(a, io, root ++ "/p/other", false);
+    const all = try sweepMirror(a, io, root ++ "/p/other", &.{}, false);
     try testing.expectEqual(@as(usize, 1), all.files);
     try testing.expect(!runtime.exists(io, root ++ "/p/other"));
 
     // The emptied way to a mirror goes too, but not past the prefix or a
     // directory that holds something.
     try touch(io, root ++ "/q/deep/er/x.pyc");
-    _ = try sweepMirror(a, io, root ++ "/q/deep/er", false);
+    _ = try sweepMirror(a, io, root ++ "/q/deep/er", &.{}, false);
     pruneEmptyParents(io, root ++ "/q/deep/er", root);
     try testing.expect(!runtime.exists(io, root ++ "/q"));
     try testing.expect(runtime.exists(io, root));
