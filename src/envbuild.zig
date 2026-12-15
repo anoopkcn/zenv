@@ -1028,7 +1028,7 @@ fn workingPython(c: Ctx, env: *const Map, module_path: []const u8) !?Interpreter
     return null;
 }
 
-const Package = struct { name: []const u8, version: []const u8 };
+const Package = struct { name: []const u8, version: []const u8, metadata: []const u8 = "" };
 
 /// Name and Version from core metadata (a dist-info METADATA or egg-info
 /// PKG-INFO): RFC 822 style headers up to the first blank line. Lines that
@@ -1107,7 +1107,7 @@ fn scanPythonPath(a: Allocator, io: Io, python_path: []const u8) ![]const Packag
             // `pkg` points into `head_buf`, which the next file overwrites.
             try pkgs.append(
                 a,
-                .{ .name = try a.dupe(u8, pkg.name), .version = try a.dupe(u8, pkg.version) },
+                .{ .name = try a.dupe(u8, pkg.name), .version = try a.dupe(u8, pkg.version), .metadata = path },
             );
         }
     }
@@ -1701,21 +1701,28 @@ fn constraintLines(a: Allocator, pins: []const Package) ![]const []const u8 {
     return lines;
 }
 
-/// Writes one stub wheel per (name, version) argument pair into the directory
-/// given first: core metadata with Name and Version only. Module packages are
-/// often built with local versions (torch 2.9.1+cu128) that no index has, so
-/// pinning them resolves only when uv finds these stubs with --find-links. They
-/// carry no Requires-Dist: a module package counts as complete as installed,
-/// as pip takes an installed package, and uv adds nothing the module's metadata
-/// names but the module does not ship. The stubs are never installed.
 const stub_script =
     \\import os, re, sys, zipfile
+    \\from email.parser import BytesHeaderParser
+    \\from pip._vendor.packaging.version import Version, InvalidVersion
     \\out, args = sys.argv[1], sys.argv[2:]
-    \\for name, version in zip(args[::2], args[1::2]):
+    \\for name, version, path in zip(args[::3], args[1::3], args[2::3]):
+    \\    try:
+    \\        version = str(Version(version))
+    \\    except InvalidVersion:
+    \\        continue
+    \\    meta = f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n"
+    \\    if path:
+    \\        with open(path, "rb") as f:
+    \\            headers = BytesHeaderParser().parse(f)
+    \\        for key in ("Provides-Extra", "Requires-Dist"):
+    \\            for value in headers.get_all(key, []):
+    \\                if key == "Provides-Extra" or re.search(r"\bextra\b", value.partition(";")[2]):
+    \\                    meta += f"{key}: {value}\n"
     \\    stem = re.sub(r"[-_.]+", "_", name).lower() + "-" + version
     \\    info = stem + ".dist-info/"
     \\    with zipfile.ZipFile(os.path.join(out, stem + "-py3-none-any.whl"), "w") as z:
-    \\        z.writestr(info + "METADATA", f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
+    \\        z.writestr(info + "METADATA", meta)
     \\        z.writestr(info + "WHEEL", "Wheel-Version: 1.0\nGenerator: zenv\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
     \\        z.writestr(info + "RECORD", "")
 ;
@@ -1730,7 +1737,7 @@ fn writeStubs(
 ) !void {
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(c.arena, &.{ venv_python, "-I", "-c", stub_script, dir });
-    for (pins) |p| try argv.appendSlice(c.arena, &.{ p.name, p.version });
+    for (pins) |p| try argv.appendSlice(c.arena, &.{ p.name, p.version, p.metadata });
     const t = try runStep(c, box, argv.items, env, null);
     if (!t.success()) return fail(c, "Could not write the module package stubs ({f}).", .{t});
 }
@@ -1767,6 +1774,7 @@ fn compileArgv(
     reqs: []const u8,
     constraints: []const u8,
     stubs: []const u8,
+    links: ?[]const u8,
     out: []const u8,
 ) ![]const []const u8 {
     var argv: std.ArrayList([]const u8) = .empty;
@@ -1775,6 +1783,10 @@ fn compileArgv(
         "--no-header", "--no-annotate", "--quiet",
     });
     if (no_cache) try argv.append(a, "--no-cache");
+    if (links) |dirs| {
+        var it = std.mem.tokenizeAny(u8, dirs, " \t\n");
+        while (it.next()) |dir| try argv.appendSlice(a, &.{ "--find-links", dir });
+    }
     try argv.appendSlice(a, &.{ "-c", constraints, "--find-links", stubs, "-o", out, reqs });
     return argv.items;
 }
@@ -1836,19 +1848,20 @@ fn installRequirements(
     source: Source,
 ) !void {
     const resolves = resolvesAgainstProvided(opts.uv, provided);
-    // pip in an image is given the pinned image packages as constraints
-    // (below), so it checks every requirement against them, as uv does.
-    const pins_image = !resolves and source == .image and provided.len > 0;
+    const extras = for (plan.overrides) |o| {
+        if (std.mem.findScalar(u8, o.requirement, '[') != null) break true;
+    } else false;
+    const pin_provided = !resolves and (source == .image or extras) and provided.len > 0;
     if (opts.flags.force_deps) {
         info(c, "Using --force: installing all specified dependencies", .{});
-    } else if (!resolves and !pins_image) {
+    } else if (!resolves and !pin_provided) {
         for (plan.overrides) |o| info(
             c,
             "Excluding '{s}' (provided by the {s} as {s}=={s})",
             .{ o.requirement, source.noun(), o.name, o.module_version },
         );
     }
-    const lines = if (resolves or pins_image) try resolveInput(c.arena, plan) else plan.install;
+    const lines = if (resolves or pin_provided) try resolveInput(c.arena, plan) else plan.install;
     if (lines.len == 0) {
         info(c, "No dependencies to install.", .{});
         return;
@@ -1866,10 +1879,7 @@ fn installRequirements(
         "Installing {d} package(s) ({d} provided by the {s})",
         .{ plan.install.len, plan.overrides.len, source.noun() },
     );
-    // pip takes the image's packages as installed, but would put another
-    // version of one into the venv when a requirement asks for it. Pinned,
-    // such a requirement fails the install instead, as it does with uv.
-    if (pins_image) {
+    if (pin_provided) {
         const constraints = try writeConstraints(c, opts.venv_dir, try pinnable(c.arena, provided));
         defer cwd.deleteFile(c.io, constraints) catch {};
         info(c, "Keeping {d} package(s) of the {s} at their versions", .{ provided.len, source.noun() });
@@ -1936,6 +1946,7 @@ fn installAgainstProvided(
         reqs_path,
         constraints,
         stubs,
+        env.get("UV_FIND_LINKS"),
         resolved_path,
     );
     const t = try runStep(c, opts.box, argv, env, opts.project_dir);
@@ -2622,13 +2633,14 @@ test "compileArgv resolves for the venv's Python under the constraints" {
         "reqs.txt",
         "c.txt",
         "stubs",
+        "local  /wheels",
         "out.txt",
     );
     const want = [_][]const u8{
-        "/opt/uv",     "pip",           "compile", "--python",   "/v/bin/python",
-        "--no-header", "--no-annotate", "--quiet", "--no-cache", "-c",
-        "c.txt",       "--find-links",  "stubs",   "-o",         "out.txt",
-        "reqs.txt",
+        "/opt/uv",      "pip",           "compile", "--python",   "/v/bin/python",
+        "--no-header",  "--no-annotate", "--quiet", "--no-cache", "--find-links",
+        "local",        "--find-links",  "/wheels", "-c",         "c.txt",
+        "--find-links", "stubs",         "-o",      "out.txt",    "reqs.txt",
     };
     try testing.expectEqual(want.len, argv.len);
     for (want, argv) |w, g| try testing.expectEqualStrings(w, g);
