@@ -15,6 +15,8 @@ var log_file: ?File = null;
 /// the `zig build test` runner's stdout protocol. The setup log still works.
 pub var silent: bool = @import("builtin").is_test;
 
+pub var quiet: bool = false;
+
 /// Whether `debug` prints. `main` turns it on for ZENV_DEBUG=1|true|yes.
 pub var debug_enabled: bool = false;
 
@@ -41,7 +43,7 @@ pub fn stopLogging(io: Io) void {
 /// meanwhile (a setup hook redirecting into it) must not be overwritten.
 fn emit(io: Io, file: File, comptime fmt: []const u8, args: anytype, log: bool) void {
     var buf: [4096]u8 = undefined;
-    if (!silent) {
+    if (!silent and !(quiet and file.handle == File.stdout().handle)) {
         var w = file.writerStreaming(io, &buf);
         w.interface.print(fmt, args) catch {};
         w.interface.flush() catch {};
@@ -54,8 +56,6 @@ fn emit(io: Io, file: File, comptime fmt: []const u8, args: anytype, log: bool) 
     w.interface.flush() catch {};
 }
 
-/// Writes formatted text to stdout verbatim (no prefix, no newline, not
-/// logged): data for a shell to capture, e.g. `source $(zenv activate ...)`.
 pub fn rawOut(io: Io, comptime fmt: []const u8, args: anytype) void {
     emit(io, File.stdout(), fmt, args, false);
 }

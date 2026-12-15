@@ -37,7 +37,6 @@ const output = @import("output.zig");
 const cli = @import("cli.zig");
 const deps = @import("deps.zig");
 const container = @import("container.zig");
-const jsonc = @import("jsonc.zig");
 const sources = @import("sources.zig");
 
 const stamp_name = ".zenv.stamp";
@@ -70,6 +69,31 @@ fn foldFile(
     foldBytes(sha, content);
 }
 
+fn foldRequirements(allocator: Allocator, io: Io, sha: *std.crypto.hash.Sha1, root: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pending: std.ArrayList([]const u8) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    try pending.append(a, root);
+    while (pending.pop()) |path| {
+        const canonical = try paths.canonical(a, io, path);
+        if ((try seen.getOrPut(a, canonical)).found_existing) continue;
+        sha.update(if (seen.count() == 1) "deps\x00" else "include\x00");
+        const content = readTracked(allocator, io, path) catch |err| {
+            sha.update(if (err == error.FileNotFound) "A\x00" else "E\x00");
+            continue;
+        };
+        defer allocator.free(content);
+        foldBytes(sha, content);
+        var lines = std.mem.splitScalar(u8, content, '\n');
+        while (lines.next()) |line| {
+            const rel = deps.includePath(line) orelse continue;
+            try pending.append(a, try paths.resolvePath(a, Io.Dir.path.dirname(path) orelse ".", rel));
+        }
+    }
+}
+
 fn foldBytes(sha: *std.crypto.hash.Sha1, bytes: []const u8) void {
     sha.update("P\x00");
     sha.update(std.mem.asBytes(&bytes.len));
@@ -77,44 +101,16 @@ fn foldBytes(sha: *std.crypto.hash.Sha1, bytes: []const u8) void {
     sha.update("\x00");
 }
 
-/// Folds the part of zenv.json (`zenv_json`, its content or why it could not
-/// be read) that concerns `env_name`: `base_dir` and the env's own object,
-/// re-serialized. Editing another env in the same file then leaves this env's
-/// hash alone. A file that does not parse is folded whole.
-fn foldEnvConfig(
-    allocator: Allocator,
-    sha: *std.crypto.hash.Sha1,
-    zenv_json: anyerror![]const u8,
-    env_name: []const u8,
-) void {
+fn foldEnvConfig(allocator: Allocator, sha: *std.crypto.hash.Sha1, doc: json.Value, env_name: []const u8) !void {
     sha.update("config\x00");
-    const content = zenv_json catch |err| {
-        sha.update(if (err == error.FileNotFound) "A\x00" else "E\x00");
-        return;
-    };
-    // Comments are blanked, so editing only a comment does not cause a rebuild.
-    const stripped = jsonc.strip(allocator, content) catch return foldBytes(sha, content);
-    defer allocator.free(stripped);
-    const parsed = json.parseFromSlice(
-        json.Value,
-        allocator,
-        stripped,
-        .{},
-    ) catch return foldBytes(sha, content);
-    defer parsed.deinit();
-    if (parsed.value != .object) return foldBytes(sha, content);
     for ([_][]const u8{ "base_dir", env_name }) |key| {
         sha.update(key);
         sha.update("\x00");
-        const value = parsed.value.object.get(key) orelse {
+        const value = doc.object.get(key) orelse {
             sha.update("A\x00");
             continue;
         };
-        const text = json.Stringify.valueAlloc(
-            allocator,
-            value,
-            .{},
-        ) catch return foldBytes(sha, content);
+        const text = try json.Stringify.valueAlloc(allocator, value, .{});
         defer allocator.free(text);
         foldBytes(sha, text);
     }
@@ -152,11 +148,11 @@ fn hashTracked(
     anchor_dir: []const u8,
     env_name: []const u8,
     env_config: *const config.Env,
-    zenv_json: anyerror![]const u8,
+    doc: json.Value,
     build: Build,
 ) ![40]u8 {
     var sha: std.crypto.hash.Sha1 = .init(.{});
-    foldEnvConfig(allocator, &sha, zenv_json, env_name);
+    try foldEnvConfig(allocator, &sha, doc, env_name);
     const tracked = [_]struct { []const u8, ?[]const u8 }{
         .{ "deps", env_config.dependency_file },
         .{ "modules", env_config.modules_file },
@@ -167,7 +163,9 @@ fn hashTracked(
         const key, const configured = t;
         const p = try paths.resolvePath(allocator, anchor_dir, configured orelse continue);
         defer allocator.free(p);
-        foldFile(allocator, io, &sha, key, p);
+        if (std.mem.eql(u8, key, "deps") and !sources.isPyproject(p)) {
+            try foldRequirements(allocator, io, &sha, p);
+        } else foldFile(allocator, io, &sha, key, p);
     }
     // The image by a cheap identity (`container.fingerprint`), so a re-pulled
     // image rebuilds the env. Folded only for container envs, and not for an
@@ -336,7 +334,7 @@ fn runSetup(
         allocator,
         []const u8,
         &.{
-            &.{ self_exe, "setup", entry.env_name, "--no-host", "--reuse-module-cache" },
+            &.{ self_exe, "setup", entry.env_name, "--no-host", "--reuse-module-cache", "--auto-setup" },
             replay_flags,
         },
     );
@@ -350,7 +348,7 @@ fn runSetup(
         .{ entry.env_name, reason },
     );
 
-    const res = runtime.run(allocator, io, argv, .{ .cwd = entry.project_dir }) catch |err| {
+    const res = runtime.run(allocator, io, argv, .{ .cwd = entry.project_dir, .stderr_limit = .limited(1024 * 1024), .stdout_limit = .limited(1024 * 1024) }) catch |err| {
         output.rawErr(io, "ERROR: auto-setup failed to start: {t}\n", .{err});
         return error.AutoSetupFailed;
     };
@@ -411,7 +409,7 @@ fn currentHash(
     const env_cfg = file.project.getEnvironment(env_name) orelse return null;
     const build = try buildOf(allocator, stamp.flags);
     defer allocator.free(build.groups);
-    return try hashTracked(allocator, io, project_dir, env_name, env_cfg, file.content, build);
+    return try hashTracked(allocator, io, project_dir, env_name, env_cfg, file.document.value, build);
 }
 
 /// A removed/broken config, or an env it no longer defines, counts as no drift:
@@ -452,15 +450,30 @@ fn drift(ctx: Ctx, entry: *const Registry.Entry) !Drift {
     return .{ .changed = stamp };
 }
 
-/// THE GATE. Call after an environment is resolved and before a command uses its
-/// venv. If the env's tracked files differ from the recorded stamp (or no stamp
-/// exists yet), silently re-runs setup first. Bypassed entirely when
-/// ZENV_NO_AUTO_SETUP is set. Never recurses: `setup` does not go through here.
+pub fn disabled(ctx: Ctx) bool {
+    const value = ctx.getEnv("ZENV_NO_AUTO_SETUP") orelse return false;
+    return std.mem.eql(u8, value, "1") or std.ascii.eqlIgnoreCase(value, "true") or std.ascii.eqlIgnoreCase(value, "yes");
+}
+
+pub fn currentEntry(ctx: Ctx, entry: *const Registry.Entry) !*const Registry.Entry {
+    const current = if (try rebuild(ctx, entry)) refreshed: {
+        const registry = try Registry.load(ctx.arena, ctx.io, ctx.env);
+        const ref = registry.find(entry.env_name, entry.project_dir) orelse return error.EnvironmentChanged;
+        break :refreshed registry.get(ref);
+    } else entry;
+    try @import("ownership.zig").check(ctx, current.venv_path, current.project_dir, current.env_name, false);
+    return current;
+}
+
 pub fn ensureUpToDate(ctx: Ctx, entry: *const Registry.Entry) !void {
-    if (ctx.getEnv("ZENV_NO_AUTO_SETUP")) |_| return;
+    _ = try rebuild(ctx, entry);
+}
+
+fn rebuild(ctx: Ctx, entry: *const Registry.Entry) !bool {
+    if (disabled(ctx)) return false;
 
     switch (try drift(ctx, entry)) {
-        .none => {},
+        .none => return false,
         .changed => |stamp| {
             defer stamp.deinit();
             try runSetup(
@@ -473,6 +486,7 @@ pub fn ensureUpToDate(ctx: Ctx, entry: *const Registry.Entry) !void {
         // Force a one-time re-setup with no replayed flags.
         .unstamped => try runSetup(ctx, entry, &.{}, "no build record found"),
     }
+    return true;
 }
 
 /// True when the gate would rebuild the env. Never builds: for callers that
@@ -500,26 +514,30 @@ pub const Setup = struct {
     venv_dir: []const u8,
     /// The zenv.json setup built from.
     file: *const validation.ProjectFile,
+    hash: ?[40]u8 = null,
     flags: cli.Flags,
     /// The `--group` names.
     groups: []const []const u8,
 };
 
-/// Records a finished setup, so run/activate/cd/jupyter can detect config
-/// drift later and rebuild with the same flags.
-pub fn recordSetup(ctx: Ctx, setup: Setup) !void {
+pub fn setupHash(ctx: Ctx, setup: Setup) ![40]u8 {
     const allocator = ctx.arena;
     const env_cfg = setup.file.project.getEnvironment(setup.env_name) orelse
         return error.EnvironmentNotFound;
-    const hash = try hashTracked(
+    return hashTracked(
         allocator,
         ctx.io,
         setup.project_dir,
         setup.env_name,
         env_cfg,
-        setup.file.content,
+        setup.file.document.value,
         .{ .groups = setup.groups, .editable = setup.flags.editable },
     );
+}
+
+pub fn recordSetup(ctx: Ctx, setup: Setup) !void {
+    const allocator = ctx.arena;
+    const hash = setup.hash orelse try setupHash(ctx, setup);
     const tokens = try setup.flags.buildTokens(allocator, setup.groups);
     defer allocator.free(tokens);
     try writeStamp(allocator, ctx.io, setup.venv_dir, &hash, tokens);
@@ -544,7 +562,10 @@ pub const Change = struct {
         return .{
             .fresh = !(isStale(ctx, entry) catch true),
             .venv_path = try ctx.arena.dupe(u8, entry.venv_path),
-            .saved = Io.Dir.cwd().readFileAlloc(ctx.io, path, ctx.arena, .limited(1024 * 1024)) catch null,
+            .saved = Io.Dir.cwd().readFileAlloc(ctx.io, path, ctx.arena, .limited(1024 * 1024)) catch |err| switch (err) {
+                error.FileNotFound => null,
+                else => return err,
+            },
         };
     }
 
@@ -576,7 +597,7 @@ pub const Change = struct {
     pub fn abort(self: *const Change, ctx: Ctx) void {
         const path = stampPath(ctx.arena, self.venv_path) catch return;
         if (self.saved) |data| {
-            Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = path, .data = data }) catch {};
+            runtime.writeFileAtomic(ctx.io, path, data, .{}) catch output.printWarning(ctx.io, "Could not restore the build record at {s}.", .{path});
         } else Io.Dir.cwd().deleteFile(ctx.io, path) catch {};
     }
 };
@@ -656,9 +677,9 @@ fn computeTrackedHash(
 ) ![40]u8 {
     const path = try Io.Dir.path.join(allocator, &.{ dir, "zenv.json" });
     defer allocator.free(path);
-    const content = readTracked(allocator, io, path);
-    defer if (content) |c| allocator.free(c) else |_| {};
-    return hashTracked(allocator, io, dir, env_name, env_config, content, .{});
+    var file = try validation.load(allocator, io, path, null, .quiet);
+    defer file.deinit(allocator);
+    return hashTracked(allocator, io, dir, env_name, env_config, file.document.value, .{});
 }
 
 /// An empty, absolute scratch directory (tracked paths are anchored at it).

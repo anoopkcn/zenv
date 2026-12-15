@@ -76,6 +76,7 @@ const setup_flags = [_]Flag{
     .@"--no-cache",
     .@"--jupyter",
     .@"--reuse-module-cache",
+    .@"--auto-setup",
     .@"--group",
 };
 const register_flags = [_]Flag{.@"--no-host"};
@@ -554,6 +555,7 @@ pub fn handleSetup(ctx: Ctx, registry: *Registry, args: []const []const u8) !voi
         std.process.exit(1);
     }
     if (positional(args, if (flags.init_mode) 2 else 1)) |arg| return unexpected(io, arg);
+    if (flags.auto_setup) output.quiet = true;
     if (flags.init_mode) setupInit(ctx, args, flags);
     var file = try validation.load(allocator, io, "zenv.json", ctx.getEnv("HOME"), .loud);
     defer file.deinit(allocator);
@@ -613,6 +615,14 @@ pub fn handleSetup(ctx: Ctx, registry: *Registry, args: []const []const u8) !voi
     const display_target = if (targets.len > 0) targets[0] else "any";
 
     try ownership.check(ctx, env_dir_path, setup_cwd, env_name, true);
+    if (flags.auto_setup) {
+        var current = try Registry.load(allocator, io, ctx.env);
+        defer current.deinit();
+        if (current.find(env_name, setup_cwd)) |ref| {
+            const entry = current.get(ref);
+            if (std.mem.eql(u8, entry.venv_path, env_dir_path) and !try autosetup.isStale(ctx, entry)) return;
+        }
+    }
     try Io.Dir.cwd().createDirPath(io, env_dir_path);
     try refuseEnvDirOverlap(ctx, env_dir_path, setup_cwd, "set up");
     try ownership.check(ctx, env_dir_path, setup_cwd, env_name, true);
@@ -639,6 +649,15 @@ pub fn handleSetup(ctx: Ctx, registry: *Registry, args: []const []const u8) !voi
 
     // 1. Collect the dependencies. They live in `allocator` (main's arena);
     // config strings are borrowed.
+    var setup: autosetup.Setup = .{
+        .project_dir = setup_cwd,
+        .env_name = env_name,
+        .venv_dir = env_dir_path,
+        .file = &file,
+        .flags = flags,
+        .groups = groups,
+    };
+    setup.hash = try autosetup.setupHash(ctx, setup);
     const collected = try sources.collect(ctx, env_config, setup_cwd, groups, flags.editable);
     // 2. Build the environment: modules, venv, dependencies, hooks.
     try envbuild.run(ctx, .{
@@ -672,19 +691,7 @@ pub fn handleSetup(ctx: Ctx, registry: *Registry, args: []const []const u8) !voi
         try jupyter.ensureKernel(ctx, env_name, env_dir_path, run_as);
     }
 
-    // Record the build so run/activate/cd/jupyter can detect config drift
-    // later and auto-rebuild. Non-fatal: setup already succeeded; a missing
-    // record just forces the next gated command to re-setup.
-    autosetup.recordSetup(ctx, .{
-        .project_dir = setup_cwd,
-        .env_name = env_name,
-        .venv_dir = env_dir_path,
-        .file = &file,
-        .flags = flags,
-        .groups = groups,
-    }) catch |err| {
-        output.printWarning(io, "could not write setup stamp: {t}", .{err});
-    };
+    try autosetup.recordSetup(ctx, setup);
 
     output.print(io, "Environment '{s}' setup complete and registered in global registry.", .{env_name});
     printUsage(io, env_config, env_name);
@@ -1005,8 +1012,7 @@ pub fn handleActivate(
     // Rebuild the env first if its config/dependency files changed. The rebuild
     // is silent and any notice goes to stderr, so stdout stays just the
     // activate-script path that the shell sources.
-    try autosetup.ensureUpToDate(ctx, registry.get(ref));
-    const entry = registry.get(ref);
+    const entry = try autosetup.currentEntry(ctx, registry.get(ref));
     if (try launch.containerOf(ctx, entry.venv_path) != null) {
         output.printError(
             io,
@@ -1444,8 +1450,7 @@ pub fn handleRun(
 
     const ref = try resolve(ctx, registry, args[2]);
     // Rebuild the env first if its config/dependency files changed (silent).
-    try autosetup.ensureUpToDate(ctx, registry.get(ref));
-    const entry = registry.get(ref);
+    const entry = try autosetup.currentEntry(ctx, registry.get(ref));
     const venv_path = entry.venv_path;
 
     const term = try launch.start(ctx, venv_path, command, command_args, .replace);
@@ -2556,7 +2561,7 @@ fn handleJupyterCreate(
     // Same host-aware resolver as every other command: ids, aliases and "."
     // work, and on a shared filesystem the kernel binds to THIS machine's env.
     const ref = try resolve(ctx, registry, identifier);
-    const entry = registry.get(ref);
+    var entry = registry.get(ref);
     const zenv_json_path = try Io.Dir.path.join(ctx.arena, &.{ entry.project_dir, "zenv.json" });
     // With an unusable zenv.json the env is used as last built (the gate says
     // so); whether it has Python is then read off its venv.
@@ -2569,7 +2574,7 @@ fn handleJupyterCreate(
     );
     // Rebuild the env first if its config/dependency files changed (silent), so
     // the kernel is created against an up-to-date environment.
-    try autosetup.ensureUpToDate(ctx, entry);
+    entry = try autosetup.currentEntry(ctx, entry);
     if (try launch.containerOf(ctx, entry.venv_path)) |img| {
         if (img.runtime == .docker) return noDockerKernel(io, entry.env_name);
     }

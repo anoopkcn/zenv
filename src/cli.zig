@@ -15,6 +15,7 @@ pub const Flag = enum {
     @"--jupyter",
     @"--zenv",
     @"--reuse-module-cache",
+    @"--auto-setup",
     @"--no-python",
     @"--group",
     @"--dry-run",
@@ -59,6 +60,7 @@ pub const Flags = struct {
     no_python: bool = false,
     /// --reuse-module-cache
     reuse_module_cache: bool = false,
+    auto_setup: bool = false,
     /// --dry-run (add, remove)
     dry_run: bool = false,
 
@@ -76,6 +78,7 @@ pub const Flags = struct {
         .@"--jupyter" = "create_jupyter_kernel",
         .@"--zenv" = "zenv_only",
         .@"--reuse-module-cache" = "reuse_module_cache",
+        .@"--auto-setup" = "auto_setup",
         .@"--no-python" = "no_python",
         .@"--group" = null,
         .@"--dry-run" = "dry_run",

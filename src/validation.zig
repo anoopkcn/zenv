@@ -61,6 +61,10 @@ pub const LoadResult = union(enum) {
 /// builds, which is the whole point of unifying the two former encodings.
 /// `home` is the HOME that `${HOME}` in a value stands for (see `expandHome`).
 pub fn loadConfig(allocator: Allocator, content: []const u8, home: ?[]const u8) !LoadResult {
+    return parseConfig(allocator, content, home, null);
+}
+
+fn parseConfig(allocator: Allocator, content: []const u8, home: ?[]const u8, keep: ?*json.Parsed(json.Value)) !LoadResult {
     var errors: ErrorList = .empty;
     errdefer freeErrors(allocator, &errors);
 
@@ -76,7 +80,7 @@ pub fn loadConfig(allocator: Allocator, content: []const u8, home: ?[]const u8) 
         json.Value,
         allocator,
         &scanner,
-        .{},
+        .{ .allocate = .alloc_always },
     ) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
@@ -90,8 +94,8 @@ pub fn loadConfig(allocator: Allocator, content: []const u8, home: ?[]const u8) 
             return .{ .errors = errors };
         },
     };
-    // Every built field is duped, so the tree is not needed beyond this walk.
-    defer parsed.deinit();
+    var retained = false;
+    defer if (!retained) parsed.deinit();
 
     const root = parsed.value;
     if (root != .object) {
@@ -143,7 +147,7 @@ pub fn loadConfig(allocator: Allocator, content: []const u8, home: ?[]const u8) 
             try addProblem(
                 allocator,
                 &errors,
-                "Invalid environment name '{s}': use letters, digits, '_', '-' and '.' (not '.' or '..')",
+                "Invalid environment name '{s}': use letters, digits, '_', '-' and '.' (no leading '-', '.', '..' or 'base_dir')",
                 .{key},
                 "{s}",
                 .{key},
@@ -178,6 +182,10 @@ pub fn loadConfig(allocator: Allocator, content: []const u8, home: ?[]const u8) 
     }
 
     errors.deinit(allocator);
+    if (keep) |dest| {
+        dest.* = parsed;
+        retained = true;
+    }
     return .{ .config = project };
 }
 
@@ -288,7 +296,11 @@ fn buildEnv(
         "modules",         "dependencies", "dev_dependencies", "module_cache", "python",
     }) |field| try buildField(allocator, errors, value, env_name, field, &@field(env, field));
 
-    // A Python-free env has nothing to install into.
+    for (env.target_machines.items, 0..) |target, i| {
+        const trimmed = std.mem.trim(u8, target, " \t\r\n");
+        if (trimmed.len == 0 or trimmed.len != target.len or std.mem.findScalar(u8, target, ',') != null)
+            try addProblem(allocator, errors, "Machine names must be nonempty and contain no commas or surrounding whitespace", .{}, "{s}.target_machines[{d}]", .{ env_name, i });
+    }
     if (!env.python) {
         const fields = [_]struct { name: []const u8, set: bool }{
             .{ .name = "dependencies", .set = env.dependencies.items.len > 0 },
@@ -809,10 +821,12 @@ fn printProblems(io: Io, errors: []const Problem) void {
 /// hashes) and what it builds.
 pub const ProjectFile = struct {
     content: []u8,
+    document: json.Parsed(json.Value),
     project: config.Project,
 
     pub fn deinit(self: *ProjectFile, allocator: Allocator) void {
         self.project.deinit();
+        self.document.deinit();
         allocator.free(self.content);
     }
 };
@@ -852,14 +866,15 @@ pub fn load(
     };
     errdefer allocator.free(content);
 
-    switch (try loadConfig(allocator, content, home)) {
+    var document: json.Parsed(json.Value) = undefined;
+    switch (try parseConfig(allocator, content, home, &document)) {
         .errors => |errs| {
             var e = errs;
             defer freeErrors(allocator, &e);
             if (report == .loud) printProblems(io, e.items);
             return error.InvalidFormat;
         },
-        .config => |c| return .{ .content = content, .project = c },
+        .config => |c| return .{ .content = content, .document = document, .project = c },
     }
 }
 

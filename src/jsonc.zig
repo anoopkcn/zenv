@@ -16,6 +16,7 @@ const Allocator = std.mem.Allocator;
 /// comment is left in place for the JSON parser to report where it starts.
 pub fn strip(a: Allocator, text: []const u8) ![]u8 {
     const out = try a.dupe(u8, text);
+    if (std.mem.startsWith(u8, text, "\xef\xbb\xbf")) @memset(out[0..3], ' ');
     var i: usize = 0;
     while (i < out.len) {
         if (out[i] == '"') {

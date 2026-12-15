@@ -175,7 +175,9 @@ Give `zenv remove` the same options you gave `zenv add`, such as `--dev`, so tha
 
 ### Environments that stay up to date
 
-You do not need to remember to rebuild. When `zenv.json` or a file it points to has changed, the next `zenv run` or `zenv activate` rebuilds the environment first and then carries on. You can also rebuild at any time with `zenv setup <name>`.
+You do not need to remember to rebuild. When `zenv.json` or a file it points to has changed, the next `zenv run` or `zenv activate` rebuilds the environment first and then carries on. This includes local files referenced by `-r` or `-c` in a requirements file. You can also rebuild at any time with `zenv setup <name>`.
+
+Setup reuses a compatible virtual environment and installs the declared requirements. Deleting a line from a manifest can leave the package installed. Use `zenv remove <name> <package>` to remove the entry and check whether the package can be uninstalled.
 
 Setup creates the environment directory or uses an empty one. It reuses a nonempty directory only when it recognizes the environment, so two projects cannot share the same destination. Choose a separate `base_dir` for each project if their names overlap. `zenv rm <name>` deletes the whole environment directory. It does not accept `--dry-run`.
 
