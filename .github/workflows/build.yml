@@ -29,3 +29,6 @@ jobs:
 
       - name: Run tests
         run: zig build test
+
+      - name: Run CLI checks
+        run: bash test/cli.sh zig-out/bin/zenv

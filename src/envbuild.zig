@@ -694,7 +694,7 @@ const module_script =
     \\snap=$1; shift
     \\if ! command -v module >/dev/null 2>&1; then
     \\  if [ -n "${LMOD_CMD:-}" ]; then
-    \\    module() { eval "$("$LMOD_CMD" bash "$@")"; }
+    \\    module() { local code; code=$("$LMOD_CMD" bash "$@") || return $?; eval "$code"; }
     \\  else
     \\    exit 3
     \\  fi
@@ -829,7 +829,7 @@ fn moduleDelta(a: Allocator, base: []const Entry, loaded: []const Entry) !Delta 
     for (loaded) |e| {
         if (std.mem.startsWith(u8, e.name, "BASH_FUNC_")) continue;
         if (isOneOf(e.name, &volatile_vars)) continue;
-        const prev = before.get(e.name);
+        const prev = if (before.fetchRemove(e.name)) |kv| kv.value else null;
         if (prev != null and std.mem.eql(u8, prev.?, e.value)) continue;
         if (!envspec.isIdentifier(e.name)) {
             untrusted = true;
@@ -848,6 +848,14 @@ fn moduleDelta(a: Allocator, base: []const Entry, loaded: []const Entry) !Delta 
         } else {
             try ops.append(a, .{ .op = .set, .name = e.name, .value = e.value });
         }
+    }
+    for (base) |e| {
+        if (!before.contains(e.name) or isOneOf(e.name, &volatile_vars) or std.mem.startsWith(u8, e.name, "BASH_FUNC_")) continue;
+        if (!envspec.isIdentifier(e.name)) {
+            untrusted = true;
+            continue;
+        }
+        try ops.append(a, .{ .op = .unset, .name = e.name });
     }
     return .{ .ops = ops.items, .untrusted = untrusted };
 }
@@ -2253,6 +2261,7 @@ test "moduleDelta: prepends added path parts, sets changed vars, skips noise" {
         .{ .name = "KEEP", .value = "same" },
         .{ .name = "MANPATH", .value = "/m" },
         .{ .name = "CPATH", .value = "/base" },
+        .{ .name = "OLD_LIB", .value = "old" },
     };
     const loaded = [_]Entry{
         .{ .name = "PATH", .value = "/gcc/bin:/usr/bin" },
@@ -2266,7 +2275,9 @@ test "moduleDelta: prepends added path parts, sets changed vars, skips noise" {
     };
     const d = try moduleDelta(a, &base, &loaded);
     try testing.expect(!d.untrusted);
-    try testing.expectEqual(@as(usize, 6), d.ops.len);
+    try testing.expectEqual(@as(usize, 7), d.ops.len);
+    try testing.expectEqual(envspec.OpKind.unset, d.ops[6].op);
+    try testing.expectEqualStrings("OLD_LIB", d.ops[6].name);
     try testing.expectEqualStrings("/gcc/bin", d.ops[0].value);
     try testing.expectEqual(envspec.OpKind.prepend, d.ops[1].op);
     try testing.expectEqualStrings("/gcc/lib", d.ops[1].value);

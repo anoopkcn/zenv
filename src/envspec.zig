@@ -49,7 +49,7 @@ pub const module_cache_file = ".zenv_module_cache.json";
 /// Bump when capture or replay semantics change; a cache with another version
 /// is never replayed (activation falls back to `module load`). 2: captured
 /// from `env -0` snapshots by zenv itself, stored as JSON.
-pub const module_cache_version: u32 = 2;
+pub const module_cache_version: u32 = 3;
 
 /// Contents of module_cache_file. `system` is the cluster it was captured on
 /// (`${SYSTEMNAME:-$(hostname)}`); `modules_sig` identifies the module list so

@@ -688,7 +688,7 @@ fn printUsage(io: Io, env_config: *const config.Env, env_name: []const u8) void 
     if (env_config.container != null) {
         output.print(io, "Usage: zenv run {s} <command>", .{env_name});
     } else {
-        output.print(io, "Usage: source $(zenv activate {s})", .{env_name});
+        output.print(io, "Usage: source \"$(zenv activate {s})\"", .{env_name});
     }
 }
 

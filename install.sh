@@ -93,12 +93,6 @@ elif case ":${PATH}:" in *":${INSTALL_DIR}:"*) true ;; *) false ;; esac; then
 else
   info "Adding ${INSTALL_DIR} to your PATH"
 
-  # For display in messages
-  INSTALL_DIR_DISPLAY="${INSTALL_DIR}"
-  if [ "${INSTALL_DIR#$HOME}" != "${INSTALL_DIR}" ]; then
-    INSTALL_DIR_DISPLAY="~${INSTALL_DIR#$HOME}"
-  fi
-
   # For shell config files
   INSTALL_DIR_EXPR="\$HOME${INSTALL_DIR#$HOME}"
   if [ "${INSTALL_DIR#$HOME}" = "${INSTALL_DIR}" ]; then
@@ -146,7 +140,7 @@ else
       info "You should run 'source $file'"
     done
   else
-    info "Add this to your shell config: export PATH=\"${INSTALL_DIR_DISPLAY}:\$PATH\""
+    info "Add this to your shell config: export PATH=\"${INSTALL_DIR_EXPR}:\$PATH\""
     info "Then source the config file"
   fi
 fi

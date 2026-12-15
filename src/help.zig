@@ -73,7 +73,7 @@ const topics = [_]Topic{
         \\  --pip                      Uses 'pip' even when 'uv' is available.
         \\
         \\  --no-host                  Bypasses hostname validation during setup.
-        \\                             Equivalent to "target_machines": ["*"] in zenv.json.
+        \\                             The registered targets stay unchanged.
         \\                             Use if an environment should be set up regardless of the machine.
         \\
         \\  --python                   Use the zenv-pinned Python for creating environment.
@@ -98,13 +98,13 @@ const topics = [_]Topic{
         .synopsis = "activate <name|id|.> [--shell=sh|bash|zsh|csh|tcsh|fish]",
         .entry =
         \\  activate <name|id|.>       Outputs the activation script path for an environment.
-        \\                             To use: source $(zenv activate <name|id|.>)
+        \\                             To use: source "$(zenv activate <name|id|.>)"
         \\                             csh/tcsh: source `zenv activate <name|id|.> --shell=csh`
         \\                             fish:     source (zenv activate <name|id|.> --shell=fish)
         \\                             'deactivate' then restores what activation set; activating
         \\                             another environment deactivates this one first.
         \\                             --auto [dir]: for the cd hook; like '.', but from dir:
-        \\                             source $(zenv activate --auto .)
+        \\                             source "$(zenv activate --auto .)"
         \\                             Uses the nearest zenv.json at or above dir (default: .);
         \\                             prints nothing if it has no registered env. Never rebuilds.
         ,
@@ -203,7 +203,7 @@ const topics = [_]Topic{
         .synopsis = "cd <name|id|.>",
         .entry =
         \\  cd <name|id|.>             Outputs the project directory path for an environment.
-        \\                             To use: cd $(zenv cd <name|id|.>)
+        \\                             To use: cd "$(zenv cd <name|id|.>)"
         ,
     },
     .{

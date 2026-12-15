@@ -78,7 +78,7 @@ zenv run myenv python train.py
 Or you can activate it in your shell, and type `deactivate` when you are done:
 
 ```sh
-source $(zenv activate myenv)
+source "$(zenv activate myenv)"
 ```
 
 Inside the project you can write `.` instead of the name, as in `zenv run . pytest`.
@@ -247,11 +247,11 @@ A few things differ from other environments:
 | `zenv setup <name> --init` | Write `zenv.json` and build the environment in one step. |
 | `zenv setup <name>` | Build or rebuild the environment from `zenv.json`. |
 | `zenv run <name> <command>` | Run a command inside the environment. |
-| `source $(zenv activate <name>)` | Activate the environment in your shell. |
+| `source "$(zenv activate <name>)"` | Activate the environment in your shell. |
 | `zenv add <name> <package>` | Install a package and record it. |
 | `zenv remove <name> <package>` | Uninstall a package and remove its record. |
 | `zenv ls` | List the environments for this machine. |
-| `cd $(zenv cd <name>)` | Go to the environment's project directory. |
+| `cd "$(zenv cd <name>)"` | Go to the environment's project directory. |
 | `zenv validate` | Check `zenv.json` for mistakes. |
 | `zenv clean <name>` | Remove the Python bytecode files the environment left behind. |
 | `zenv rm <name>` | Delete the whole environment. |
