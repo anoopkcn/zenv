@@ -914,6 +914,9 @@ test "pyproject: a commented-out entry is neither matched nor edited" {
         \\    # "flask",
         \\]
         \\
+        \\[tool.ruff]
+        \\line-length = 100
+        \\
     ;
     const out = (try editPyproject(a, src, "project", "dependencies", "flask>=3", false)).?;
     try testing.expectEqualStrings(
@@ -923,6 +926,9 @@ test "pyproject: a commented-out entry is neither matched nor edited" {
         \\    # "flask",
         \\    "flask>=3",
         \\]
+        \\
+        \\[tool.ruff]
+        \\line-length = 100
         \\
     , out);
 }
@@ -951,38 +957,6 @@ test "pyproject: entries on the bracket line and several per line are matched" {
     try testing.expect(std.mem.count(u8, idna, "idna") == 1);
 }
 
-// --- pyproject (pure, no I/O) ---
-
-test "pyproject: appends a runtime dep to a multi-line [project].dependencies" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const src =
-        \\[project]
-        \\name = "demo"
-        \\dependencies = [
-        \\    "requests>=2.28",
-        \\]
-        \\
-        \\[tool.ruff]
-        \\line-length = 100
-        \\
-    ;
-    const out = (try editPyproject(a, src, "project", "dependencies", "flask>=3.0", false)).?;
-    try testing.expect(std.mem.find(u8, out, "\"flask>=3.0\",") != null);
-    try testing.expect(std.mem.find(u8, out, "\"requests>=2.28\",") != null);
-    // Unrelated table preserved.
-    try testing.expect(std.mem.find(u8, out, "line-length = 100") != null);
-    // Appended after the existing entry but still inside the [project] table
-    // (before the [tool.ruff] section).
-    try testing.expect(
-        std.mem.find(u8, out, "requests>=2.28").? < std.mem.find(u8, out, "flask>=3.0").?,
-    );
-    try testing.expect(
-        std.mem.find(u8, out, "flask>=3.0").? < std.mem.find(u8, out, "[tool.ruff]").?,
-    );
-}
-
 test "pyproject keeps includes when adding and removing a package of the same name" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -994,37 +968,6 @@ test "pyproject keeps includes when adding and removing a package of the same na
     try testing.expectEqualStrings(text, removed);
     const dotted = (try editPyproject(a, text, "dependency-groups", "new.group", "python", true)).?;
     try testing.expect(std.mem.find(u8, dotted, "\"new.group\" = [") != null);
-}
-
-test "pyproject: replaces an existing runtime dep (updates the pin)" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const src =
-        \\[project]
-        \\dependencies = [
-        \\    "flask>=2.0",
-        \\    "numpy",
-        \\]
-        \\
-    ;
-    const out = (try editPyproject(a, src, "project", "dependencies", "flask==3.1", false)).?;
-    try testing.expect(std.mem.find(u8, out, "flask==3.1") != null);
-    try testing.expect(std.mem.find(u8, out, "flask>=2.0") == null);
-    try testing.expect(std.mem.find(u8, out, "\"numpy\"") != null);
-}
-
-test "pyproject: fills an empty inline array" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const src =
-        \\[project]
-        \\dependencies = []
-        \\
-    ;
-    const out = (try editPyproject(a, src, "project", "dependencies", "rich", false)).?;
-    try testing.expect(std.mem.find(u8, out, "dependencies = [\"rich\"]") != null);
 }
 
 test "pyproject: dev dep creates [dependency-groups] at EOF when absent" {
@@ -1043,26 +986,6 @@ test "pyproject: dev dep creates [dependency-groups] at EOF when absent" {
     try testing.expect(std.mem.find(u8, out, "\"pytest>=8\",") != null);
 }
 
-test "pyproject: dev dep adds the dev key under an existing [dependency-groups]" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const src =
-        \\[project]
-        \\name = "demo"
-        \\
-        \\[dependency-groups]
-        \\test = ["coverage"]
-        \\
-    ;
-    const out = (try editPyproject(a, src, "dependency-groups", "dev", "pytest", true)).?;
-    // Only one [dependency-groups] header (no duplicate table).
-    const first = std.mem.find(u8, out, "[dependency-groups]").?;
-    try testing.expect(std.mem.findPos(u8, out, first + 1, "[dependency-groups]") == null);
-    try testing.expect(std.mem.find(u8, out, "dev = [") != null);
-    try testing.expect(std.mem.find(u8, out, "coverage") != null);
-}
-
 test "pyproject: runtime fallback returns null when no [project] table" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1074,22 +997,6 @@ test "pyproject: runtime fallback returns null when no [project] table" {
     ;
     const out = try editPyproject(a, src, "project", "dependencies", "flask", false);
     try testing.expect(out == null);
-}
-
-test "pyproject: appends a comma to a comma-less last entry before inserting" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const src =
-        \\[project]
-        \\dependencies = [
-        \\    "requests"
-        \\]
-        \\
-    ;
-    const out = (try editPyproject(a, src, "project", "dependencies", "flask", false)).?;
-    try testing.expect(std.mem.find(u8, out, "\"requests\",") != null);
-    try testing.expect(std.mem.find(u8, out, "\"flask\",") != null);
 }
 
 test "pyproject: inline array entries may hold brackets and commas" {
@@ -1130,9 +1037,14 @@ test "pyproject: replacing a multi-line entry keeps its comma and comment" {
         \\
     ;
     const torch = (try editPyproject(a, src, "project", "dependencies", "torch==2.2", false)).?;
-    try testing.expect(
-        std.mem.find(u8, torch, "    \"torch==2.2\",  # cu121 on this node\n") != null,
-    );
+    try testing.expectEqualStrings(
+        \\[project]
+        \\dependencies = [
+        \\    "torch==2.2",  # cu121 on this node
+        \\    "numpy"  # last, no comma
+        \\]
+        \\
+    , torch);
 
     // Appending gives the comma-less last entry a comma before its comment.
     const flask = (try editPyproject(a, src, "project", "dependencies", "flask", false)).?;
@@ -1194,22 +1106,14 @@ test "pyproject: a table header may carry a comment" {
         \\
     ;
     const dev = (try editPyproject(a, src, "dependency-groups", "dev", "pytest", true)).?;
-    // The existing table gets the key; no second [dependency-groups] table.
-    try testing.expect(
-        std.mem.findPos(
-            u8,
-            dev,
-            std.mem.find(u8, dev, "[dependency-groups]").? + 1,
-            "[dependency-groups]",
-        ) == null,
-    );
-    try testing.expect(
-        std.mem.find(
-            u8,
-            dev,
-            "[dependency-groups]  # PEP 735\ndev = [\n    \"pytest\",\n]",
-        ) != null,
-    );
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, dev, "[dependency-groups]"));
+    try testing.expect(std.mem.find(u8, dev,
+        \\[dependency-groups]  # PEP 735
+        \\dev = [
+        \\    "pytest",
+        \\]
+        \\test = ["coverage"]
+    ) != null);
 
     // [project] ends at the commented header: [tool.foo] is not edited.
     const runtime_dep = (try editPyproject(a, src, "project", "dependencies", "flask", false)).?;
@@ -1249,48 +1153,19 @@ test "pyproject: an unterminated array is left alone" {
 
 // --- requirements.txt (I/O via runtime) ---
 
-test "requirements: append then replace de-dups by package name" {
+test "requirements: append a package and update a normalized name without losing comments" {
     const a = testing.allocator;
     const io = testing.io;
     const cwd = Io.Dir.cwd();
     const path = ".zig-cache/tmp/zenv-manifest-req.txt";
-    cwd.deleteFile(io, path) catch {};
     defer cwd.deleteFile(io, path) catch {};
 
-    try cwd.writeFile(io, .{ .sub_path = path, .data = "# deps\nrequests\n" });
-    try addToRequirementsTxt(a, io, path, "flask>=3.0");
-    {
-        const c = try cwd.readFileAlloc(io, path, a, .limited(max_file_size));
-        defer a.free(c);
-        try testing.expect(std.mem.find(u8, c, "# deps") != null);
-        try testing.expect(std.mem.find(u8, c, "requests") != null);
-        try testing.expect(std.mem.find(u8, c, "flask>=3.0") != null);
-    }
-    // Re-add flask with a different pin: replace, not duplicate.
-    try addToRequirementsTxt(a, io, path, "flask==3.1");
-    {
-        const c = try cwd.readFileAlloc(io, path, a, .limited(max_file_size));
-        defer a.free(c);
-        try testing.expect(std.mem.find(u8, c, "flask==3.1") != null);
-        try testing.expect(std.mem.find(u8, c, "flask>=3.0") == null);
-        // exactly one flask line
-        try testing.expect(std.mem.find(u8, c, "flask") == std.mem.findLast(u8, c, "flask"));
-    }
-}
-
-test "requirements: a replaced line keeps its comment; names match per PEP 503" {
-    const a = testing.allocator;
-    const io = testing.io;
-    const cwd = Io.Dir.cwd();
-    const path = ".zig-cache/tmp/zenv-manifest-req-comment.txt";
-    cwd.deleteFile(io, path) catch {};
-    defer cwd.deleteFile(io, path) catch {};
-
-    try cwd.writeFile(io, .{ .sub_path = path, .data = "Flask_Login==0.5  # auth\nrequests\n" });
+    try cwd.writeFile(io, .{ .sub_path = path, .data = "# deps\nFlask_Login==0.5  # auth\n" });
+    try addToRequirementsTxt(a, io, path, "requests");
     try addToRequirementsTxt(a, io, path, "flask-login>=0.6");
-    const c = try cwd.readFileAlloc(io, path, a, .limited(max_file_size));
-    defer a.free(c);
-    try testing.expectEqualStrings("flask-login>=0.6  # auth\nrequests\n", c);
+    const content = try cwd.readFileAlloc(io, path, a, .limited(max_file_size));
+    defer a.free(content);
+    try testing.expectEqualStrings("# deps\nflask-login>=0.6  # auth\nrequests\n", content);
 }
 
 test "requirements: creates the file when missing" {

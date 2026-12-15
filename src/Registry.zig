@@ -697,38 +697,6 @@ test "envId returns 40-char lowercase hex" {
     }
 }
 
-test "registry resolution by name, alias, and id prefix" {
-    const a = testing.allocator;
-    var reg = Registry.init(a, testing.io, &test_support.no_env);
-    defer reg.deinit();
-
-    try reg.entries.append(a, .{
-        .id = try a.dupe(u8, "0123456789abcdef0123456789abcdef01234567"),
-        .env_name = try a.dupe(u8, "myenv"),
-        .project_dir = try a.dupe(u8, "/p"),
-        .description = null,
-        .target_machines_str = try a.dupe(u8, "*"),
-        .venv_path = try a.dupe(u8, "/p/zenv/myenv"),
-        .aliases = .empty,
-    });
-
-    try testing.expectEqual(@as(usize, 0), (try reg.resolveAgainstCwd("myenv", null, null)).idx);
-    try testing.expectError(
-        error.EnvironmentNotRegistered,
-        reg.resolveAgainstCwd("nope", null, null),
-    );
-    try testing.expectEqual(
-        @as(usize, 0),
-        (try reg.resolveAgainstCwd("0123456789abcdef", null, null)).idx,
-    ); // id prefix
-
-    try reg.attachAlias("me", "myenv");
-    try testing.expectEqual(@as(usize, 0), (try reg.resolveAgainstCwd("me", null, null)).idx);
-    try testing.expectEqualStrings("myenv", reg.resolveAlias("me").?);
-    try testing.expect(reg.detachAlias("me"));
-    try testing.expect(reg.resolveAlias("me") == null);
-}
-
 /// Appends a minimal entry for resolution tests (venv_path mirrors the dir; not asserted on).
 fn tAppend(reg: *Registry, id: []const u8, name: []const u8, dir: []const u8) !void {
     try tAppendT(reg, id, name, dir, "*");
@@ -826,9 +794,8 @@ fn tSharedAliasReg(reg: *Registry) !void {
     try reg.attachAlias("dev", "env_m2");
 }
 
-test "resolveAgainstCwd: a shared alias is disambiguated by the current host" {
-    const a = testing.allocator;
-    var reg = Registry.init(a, testing.io, &test_support.no_env);
+test "a shared alias resolves only when the host selects one environment" {
+    var reg = Registry.init(testing.allocator, testing.io, &test_support.no_env);
     defer reg.deinit();
     try tSharedAliasReg(&reg);
 
@@ -836,25 +803,8 @@ test "resolveAgainstCwd: a shared alias is disambiguated by the current host" {
     try testing.expectEqualStrings("env_m1", reg.get(r1).env_name);
     const r2 = try reg.resolveAgainstCwd("dev", null, "machine2");
     try testing.expectEqualStrings("env_m2", reg.get(r2).env_name);
-}
-
-test "resolveAgainstCwd: a shared alias is ambiguous without a hostname" {
-    const a = testing.allocator;
-    var reg = Registry.init(a, testing.io, &test_support.no_env);
-    defer reg.deinit();
-    try tSharedAliasReg(&reg);
     try testing.expectError(error.AmbiguousIdentifier, reg.resolveAgainstCwd("dev", null, null));
-}
-
-test "resolveAgainstCwd: a shared alias matching no host is ambiguous" {
-    const a = testing.allocator;
-    var reg = Registry.init(a, testing.io, &test_support.no_env);
-    defer reg.deinit();
-    try tSharedAliasReg(&reg);
-    try testing.expectError(
-        error.AmbiguousIdentifier,
-        reg.resolveAgainstCwd("dev", null, "machine3"),
-    );
+    try testing.expectError(error.AmbiguousIdentifier, reg.resolveAgainstCwd("dev", null, "machine3"));
 }
 
 test "resolveAgainstCwd: a shared alias whose holders both target '*' is ambiguous" {
@@ -881,7 +831,9 @@ test "resolveAgainstCwd: a single-holder alias resolves regardless of host" {
     // The host does not match the target, but a lone alias holder still resolves
     // (back-compat: host only breaks ties among >1 candidate).
     try testing.expectEqual(@as(usize, 0), (try reg.resolveAgainstCwd("w", null, "other")).idx);
-    try testing.expectEqual(@as(usize, 0), (try reg.resolveAgainstCwd("w", null, null)).idx);
+    try testing.expectEqualStrings("web", reg.resolveAlias("w").?);
+    try testing.expect(reg.detachAlias("w"));
+    try testing.expect(reg.resolveAlias("w") == null);
 }
 
 test "resolveAgainstCwd: '.' is disambiguated by host when envs share a project_dir" {
@@ -901,18 +853,11 @@ test "resolveAgainstCwd: '.' is disambiguated by host when envs share a project_
     );
 }
 
-test "addAlias: shares an alias across entries, rejects same-entry dup and name-shadow" {
-    const a = testing.allocator;
-    var reg = Registry.init(a, testing.io, &test_support.no_env);
+test "aliases cannot be repeated on one environment or shadow a name" {
+    var reg = Registry.init(testing.allocator, testing.io, &test_support.no_env);
     defer reg.deinit();
-    try tAppendT(&reg, "aaaaaaa1111111111111111111111111111111111", "env_m1", "/proj", "machine1");
-    try tAppendT(&reg, "bbbbbbb2222222222222222222222222222222222", "env_m2", "/proj", "machine2");
-
-    try reg.attachAlias("dev", "env_m1");
-    try reg.attachAlias("dev", "env_m2"); // shared across entries: now allowed
-    // Re-adding the same alias to the SAME entry is still rejected.
+    try tSharedAliasReg(&reg);
     try testing.expectError(error.AliasAlreadyExists, reg.attachAlias("dev", "env_m1"));
-    // An alias equal to an existing env name is still rejected (name-shadow guard).
     try testing.expectError(error.AliasAlreadyExists, reg.attachAlias("env_m2", "env_m1"));
 }
 

@@ -2632,28 +2632,6 @@ test "compileArgv resolves for the venv's Python under the constraints" {
     for (want, argv) |w, g| try testing.expectEqualStrings(w, g);
 }
 
-test "hasPythonVenv: bin/ alone is a Python-free env, any venv part is not" {
-    const test_support = @import("test_support.zig");
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const c = test_support.ctx(arena.allocator(), &test_support.no_env);
-    const io = c.io;
-    const cwd = Io.Dir.cwd();
-
-    const root = ".zig-cache/tmp/zenv-has-python-venv-test";
-    cwd.deleteTree(io, root) catch {};
-    defer cwd.deleteTree(io, root) catch {};
-    try cwd.createDirPath(io, root ++ "/bin");
-    try cwd.writeFile(io, .{ .sub_path = root ++ "/bin/hello", .data = "#!/bin/sh\n" });
-    try testing.expect(!try hasPythonVenv(c, root));
-
-    try cwd.writeFile(io, .{ .sub_path = root ++ "/pyvenv.cfg", .data = "home = /usr/bin\n" });
-    try testing.expect(try hasPythonVenv(c, root));
-    try cwd.deleteFile(io, root ++ "/pyvenv.cfg");
-    try cwd.writeFile(io, .{ .sub_path = root ++ "/bin/python", .data = "" });
-    try testing.expect(try hasPythonVenv(c, root));
-}
-
 test "runWithoutPython keeps bin/ and refuses a leftover Python venv" {
     const test_support = @import("test_support.zig");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -2686,7 +2664,11 @@ test "runWithoutPython keeps bin/ and refuses a leftover Python venv" {
     try cwd.access(io, root ++ "/.gitignore", .{});
     try testing.expect(!try hasPythonVenv(c, root));
 
-    // The env had Python before: refused, nothing removed.
+    for ([_][]const u8{ root ++ "/pyvenv.cfg", root ++ "/bin/python" }) |path| {
+        try cwd.writeFile(io, .{ .sub_path = path, .data = "" });
+        try testing.expectError(error.ProcessError, runWithoutPython(c, opts, null));
+        try cwd.deleteFile(io, path);
+    }
     try cwd.createDirPath(io, root ++ "/lib");
     try testing.expectError(error.ProcessError, runWithoutPython(c, opts, null));
     try cwd.access(io, root ++ "/lib", .{});

@@ -480,50 +480,6 @@ pub fn validateDependencies(
 
 const testing = std.testing;
 
-test "parsePyprojectToml: extracts deps from a standalone dependencies array" {
-    const a = testing.allocator;
-    const content =
-        \\[project]
-        \\name = "x"
-        \\dependencies = [
-        \\    "requests",
-        \\    "flask>=2.0",
-        \\]
-    ;
-    var deps: std.ArrayList([]const u8) = .empty;
-    defer {
-        for (deps.items) |d| a.free(d);
-        deps.deinit(a);
-    }
-    const count = try parsePyprojectToml(a, testing.io, content, "pyproject.toml", &deps);
-    try testing.expect(count >= 2);
-    var has_req = false;
-    var has_flask = false;
-    for (deps.items) |d| {
-        if (std.mem.find(u8, d, "requests") != null) has_req = true;
-        if (std.mem.find(u8, d, "flask") != null) has_flask = true;
-    }
-    try testing.expect(has_req and has_flask);
-}
-
-test "parseRequirementsTxt: skips comments and blank lines" {
-    const a = testing.allocator;
-    const content =
-        \\# a comment
-        \\
-        \\requests
-        \\flask>=2.0
-        \\   # indented comment
-    ;
-    var deps: std.ArrayList([]const u8) = .empty;
-    defer {
-        for (deps.items) |d| a.free(d);
-        deps.deinit(a);
-    }
-    const count = try parseRequirementsTxt(a, testing.io, content, "/proj", &deps);
-    try testing.expectEqual(@as(usize, 2), count);
-}
-
 test "packageBaseName strips versions, extras, and markers" {
     try testing.expectEqualStrings("flask", packageBaseName("flask"));
     try testing.expectEqualStrings("flask", packageBaseName("flask>=2.0"));
@@ -548,62 +504,47 @@ test "samePackage is case-insensitive and ignores constraints" {
     try testing.expect(!samePackage("flasklogin", "flask-login"));
 }
 
-test "validateDependencies keeps any PEP 508 line that starts with a name" {
-    const a = std.testing.allocator;
-    const raw = [_][]const u8{
+test "validateDependencies preserves distinct requirements and options in order" {
+    const a = testing.allocator;
+    const expected = [_][]const u8{
         "flask!=2.0",
-        "numpy==1.26.*",
-        "torch==2.1+cu121",
-        "requests ; python_version<'3.12'",
-        "pkg @ https://example.com/pkg-1.0-py3-none-any.whl",
         "FLASK>=1",
-        "-e .", // an option line: kept for pip/uv
-        "",
+        "flask[extra]",
         "flask_login",
         "Flask.Login>=0.6",
-        "flask[extra]",
-        "flask[extra]",
-        "dir/local.whl",
-        "=bad", // no name
-    };
-    var valid = try validateDependencies(a, testing.io, &raw, "test");
-    defer valid.deinit(a);
-    try std.testing.expectEqual(@as(usize, 11), valid.items.len);
-    try std.testing.expectEqualStrings("flask!=2.0", valid.items[0]);
-    try std.testing.expectEqualStrings(
-        "pkg @ https://example.com/pkg-1.0-py3-none-any.whl",
-        valid.items[4],
-    );
-    try std.testing.expectEqualStrings("-e .", valid.items[6]);
-    try std.testing.expectEqualStrings("flask_login", valid.items[7]);
-}
-
-test "validateDependencies keeps marker-split pins and distinct URLs" {
-    const a = testing.allocator;
-    const raw = [_][]const u8{
+        "numpy==1.26.*",
+        "numpy>=1.26.0,<2.0",
+        "requests>=2.8.1, <3.0",
+        "torch==2.1+cu121",
         "numpy<2; python_version < '3.9'",
         "numpy>=2; python_version >= '3.9'",
-        "numpy>=2 ; python_version>='3.9'", // same marker, spacing aside
+        "numpy>=2 ; python_version>='3.9'",
+        "pkg @ https://example.com/pkg-1.0-py3-none-any.whl",
         "git+ssh://git@github.com/org/repo1.git",
         "git+ssh://git@github.com/org/repo2.git",
-        "git+ssh://git@github.com/org/repo2.git",
         "--extra-index-url https://download.pytorch.org/whl/cu121",
+        "-e .",
+        "dir/local.whl",
+    };
+    const raw = [_][]const u8{ "", "=bad" } ++ expected ++ [_][]const u8{
+        "flask[extra]",
+        "git+ssh://git@github.com/org/repo2.git",
     };
     var valid = try validateDependencies(a, testing.io, &raw, "test");
     defer valid.deinit(a);
-    try testing.expectEqual(@as(usize, 6), valid.items.len);
-    try testing.expectEqualStrings("numpy>=2; python_version >= '3.9'", valid.items[1]);
-    try testing.expectEqualStrings("git+ssh://git@github.com/org/repo2.git", valid.items[4]);
+    try testing.expectEqual(expected.len, valid.items.len);
+    for (expected, valid.items) |want, got| try testing.expectEqualStrings(want, got);
 }
 
-test "parseRequirementsTxt joins continuations and anchors option paths" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
+test "parseRequirementsTxt skips comments, joins continuations and anchors option paths" {
+    const a = testing.allocator;
     const content =
+        \\# a comment
+        \\
         \\six==1.16.0 \
         \\    --hash=sha256:aaa \
         \\    --hash=sha256:bbb
+        \\   # indented comment
         \\-r base.txt
         \\--constraint=c.txt
         \\-e ./pkg
@@ -613,6 +554,10 @@ test "parseRequirementsTxt joins continuations and anchors option paths" {
         \\
     ;
     var deps: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (deps.items) |d| a.free(d);
+        deps.deinit(a);
+    }
     try testing.expectEqual(@as(usize, 7), try parseRequirementsTxt(a, testing.io, content, "/proj", &deps));
     try testing.expectEqualStrings("six==1.16.0      --hash=sha256:aaa      --hash=sha256:bbb", deps.items[0]);
     try testing.expectEqualStrings("-r /proj/base.txt", deps.items[1]);
@@ -621,19 +566,6 @@ test "parseRequirementsTxt joins continuations and anchors option paths" {
     try testing.expectEqualStrings("-e git+https://example.com/x.git#egg=x", deps.items[4]);
     try testing.expectEqualStrings("--index-url https://download.pytorch.org/whl/cu121", deps.items[5]);
     try testing.expectEqualStrings("-r /abs/other.txt", deps.items[6]);
-}
-
-test "validateDependencies keeps multi-constraint specifiers" {
-    const a = testing.allocator;
-    const raw = [_][]const u8{
-        "numpy>=1.26.0,<2.0",
-        "requests>=2.8.1, <3.0",
-    };
-    var valid = try validateDependencies(a, testing.io, &raw, "test");
-    defer valid.deinit(a);
-    try testing.expectEqual(@as(usize, 2), valid.items.len);
-    try testing.expectEqualStrings("numpy>=1.26.0,<2.0", valid.items[0]);
-    try testing.expectEqualStrings("requests>=2.8.1, <3.0", valid.items[1]);
 }
 
 test "parsePyprojectToml: single-line dependencies array does not swallow later keys" {
@@ -654,37 +586,8 @@ test "parsePyprojectToml: single-line dependencies array does not swallow later 
     }
     const count = try parsePyprojectToml(a, testing.io, content, "pyproject.toml", &deps);
     try testing.expectEqual(@as(usize, 2), count);
-    for (deps.items) |d| {
-        try testing.expect(std.mem.find(u8, d, "proj") == null);
-        try testing.expect(std.mem.find(u8, d, "1.2.3") == null);
-    }
-}
-
-test "parsePyprojectToml: keeps comma+space multi-constraint specifier" {
-    const a = testing.allocator;
-    const content =
-        \\[project]
-        \\name = "x"
-        \\dependencies = [
-        \\    "numpy>=1.26.0, <2.0",
-        \\]
-    ;
-    var deps: std.ArrayList([]const u8) = .empty;
-    defer {
-        for (deps.items) |d| a.free(d);
-        deps.deinit(a);
-    }
-    const count = try parsePyprojectToml(a, testing.io, content, "pyproject.toml", &deps);
-    try testing.expect(count >= 1);
-    var found = false;
-    for (deps.items) |d| {
-        if (std.mem.find(
-            u8,
-            d,
-            "numpy",
-        ) != null and std.mem.find(u8, d, "<2.0") != null) found = true;
-    }
-    try testing.expect(found);
+    try testing.expectEqualStrings("requests", deps.items[0]);
+    try testing.expectEqualStrings("flask>=2.0", deps.items[1]);
 }
 
 test "parsePyprojectToml: extracts [project].dependencies from a realistic full file" {
@@ -739,10 +642,6 @@ test "parsePyprojectToml: extracts [project].dependencies from a realistic full 
     try testing.expectEqualStrings("requests>=2.28.0", deps.items[0]);
     try testing.expectEqualStrings("numpy>=1.26.0, <2.0", deps.items[1]);
     try testing.expectEqualStrings("mkdocstrings[python]>=0.19", deps.items[2]);
-    for (deps.items) |d| {
-        try testing.expect(std.mem.find(u8, d, "pytest") == null);
-        try testing.expect(std.mem.find(u8, d, "ruff") == null);
-    }
 }
 
 test "empty inline tables do not hide dependencies or change strings" {

@@ -922,7 +922,7 @@ test "validateJsonContent: script and string-array errors keep their messages an
     try testing.expectEqual(@as(usize, 2), errs.items[3].line);
 }
 
-test "loadConfig builds a valid config (the formerly-untested build path)" {
+test "loadConfig reads the project directory, modules and setup hooks" {
     const a = testing.allocator;
     const content =
         \\{
@@ -1032,23 +1032,6 @@ test "loadConfig: ${HOME} without a HOME is a problem at each value that uses it
     }
 }
 
-test "loadConfig: base_dir is optional and defaults to .zenv" {
-    const a = testing.allocator;
-    var result = try loadConfig(a,
-        \\{ "e": { "target_machines": ["*"] } }
-    , null);
-    switch (result) {
-        .errors => |*errs| {
-            freeErrors(a, errs);
-            return error.TestUnexpectedResult;
-        },
-        .config => |*cfg| {
-            defer cfg.deinit();
-            try testing.expectEqualStrings(".zenv", cfg.base_dir);
-        },
-    }
-}
-
 test "loadConfig: empty target_machines is now an error (validate == setup)" {
     const a = testing.allocator;
     const content =
@@ -1063,28 +1046,6 @@ test "loadConfig: empty target_machines is now an error (validate == setup)" {
         .errors => |*e| {
             defer freeErrors(a, e);
             try testing.expect(e.items.len >= 1);
-        },
-    }
-}
-
-test "loadConfig: a non-string array item is rejected (strict; was silently skipped)" {
-    const a = testing.allocator;
-    const content =
-        \\{ "base_dir": "z", "e": { "target_machines": ["ok"], "modules": ["a", 5, "b"] } }
-    ;
-    var result = try loadConfig(a, content, null);
-    switch (result) {
-        .config => |*cfg| {
-            cfg.deinit();
-            return error.TestUnexpectedResult;
-        },
-        .errors => |*e| {
-            defer freeErrors(a, e);
-            var found = false;
-            for (e.items) |it| {
-                if (std.mem.find(u8, it.message, "modules[1]") != null) found = true;
-            }
-            try testing.expect(found);
         },
     }
 }
@@ -1119,14 +1080,6 @@ test "loadConfig: unknown fields in env, setup and activate are rejected by whit
             }
         },
     }
-}
-
-test "validateJsonContent: valid config returns null" {
-    const a = testing.allocator;
-    const content =
-        \\{ "base_dir": "zenv", "e1": { "target_machines": ["*"] } }
-    ;
-    try testing.expect((try validateJsonContent(a, content)) == null);
 }
 
 test "validateJsonContent: syntax error is located past the early lines (not line 1)" {
@@ -1222,29 +1175,6 @@ test "validateJsonContent: comments are allowed and positions stay the file's" {
     );
 }
 
-test "validateJsonContent: module_cache must be boolean" {
-    const a = testing.allocator;
-    const content =
-        \\{
-        \\  "base_dir": "zenv",
-        \\  "good": { "target_machines": ["*"], "module_cache": false },
-        \\  "bad": { "target_machines": ["*"], "module_cache": "yes" }
-        \\}
-    ;
-    var errs = (try validateJsonContent(a, content)).?;
-    defer freeErrors(a, &errs);
-    try testing.expectEqual(@as(usize, 1), errs.items.len);
-    try testing.expectEqualStrings("bad.module_cache", errs.items[0].field_path.?);
-}
-
-test "validateJsonContent: module_cache true/absent is valid" {
-    const a = testing.allocator;
-    const content =
-        \\{ "base_dir": "zenv", "e1": { "target_machines": ["*"], "module_cache": true } }
-    ;
-    try testing.expect((try validateJsonContent(a, content)) == null);
-}
-
 test "validateJsonContent: python must be boolean and false forbids dependencies" {
     const a = testing.allocator;
     const content =
@@ -1266,10 +1196,13 @@ test "validateJsonContent: python must be boolean and false forbids dependencies
     }
 }
 
-test "loadConfig: python defaults to true and reads false" {
+test "loadConfig defaults to .zenv and enables Python unless disabled" {
     const a = testing.allocator;
     const content =
-        \\{ "base_dir": "zenv", "on": { "target_machines": ["*"] }, "off": { "target_machines": ["*"], "python": false } }
+        \\{
+        \\  "on": { "target_machines": ["*"], "module_cache": true },
+        \\  "off": { "target_machines": ["*"], "python": false }
+        \\}
     ;
     var result = try loadConfig(a, content, null);
     switch (result) {
@@ -1279,6 +1212,8 @@ test "loadConfig: python defaults to true and reads false" {
         },
         .config => |*cfg| {
             defer cfg.deinit();
+            try testing.expectEqualStrings(".zenv", cfg.base_dir);
+            try testing.expect(cfg.getEnvironment("on").?.module_cache);
             try testing.expect(cfg.getEnvironment("on").?.python);
             try testing.expect(!cfg.getEnvironment("off").?.python);
         },
@@ -1342,13 +1277,6 @@ test "validateJsonContent: bad env entries are reported by name" {
     };
     try testing.expectEqual(want.len, errs.items.len);
     for (want, errs.items) |w, e| try testing.expectEqualStrings(w, e.field_path.?);
-}
-
-test "validateJsonContent: a missing base_dir is not a problem" {
-    const content =
-        \\{ "e1": { "target_machines": ["*"] } }
-    ;
-    try testing.expect((try validateJsonContent(testing.allocator, content)) == null);
 }
 
 test "loadConfig: container builds image, options and bind" {

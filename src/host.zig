@@ -289,20 +289,24 @@ test "matchesTargets: comma-separated list, blank, and no-match" {
     try testing.expect(matchesTargets("jrlogin01.jureca", "juwels, jureca"));
 }
 
-test "getSystemHostname: SYSTEMNAME takes precedence over HOSTNAME/HOST" {
+test "getSystemHostname uses the first nonempty value of SYSTEMNAME, HOSTNAME and HOST" {
     const a = testing.allocator;
-    var env_map = std.process.Environ.Map.init(a);
-    defer env_map.deinit();
-    // A node whose hostname does NOT carry the cluster name still resolves to the
-    // cluster via SYSTEMNAME, so a `target_machines: ["jureca"]` entry matches.
-    try env_map.put("SYSTEMNAME", "jureca");
-    try env_map.put("HOSTNAME", "jrc0042");
-    try env_map.put("HOST", "jrc0042");
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("SYSTEMNAME", "jureca");
+    try env.put("HOSTNAME", "jrc0042");
+    try env.put("HOST", "fallback");
 
-    const id = try getSystemHostname(a, testing.io, &env_map);
-    defer a.free(id);
-    try testing.expectEqualStrings("jureca", id);
-    try testing.expect(matchesTargets(id, "jureca"));
+    for ([_][2][]const u8{
+        .{ "SYSTEMNAME", "jureca" },
+        .{ "HOSTNAME", "jrc0042" },
+        .{ "HOST", "fallback" },
+    }) |case| {
+        const name = try getSystemHostname(a, testing.io, &env);
+        defer a.free(name);
+        try testing.expectEqualStrings(case[1], name);
+        try env.put(case[0], "");
+    }
 }
 
 test "fromSyscall: returns a non-empty hostname without the `hostname` binary" {
@@ -314,18 +318,6 @@ test "fromSyscall: returns a non-empty hostname without the `hostname` binary" {
     };
     defer a.free(name);
     try testing.expect(name.len > 0);
-}
-
-test "getSystemHostname: empty SYSTEMNAME falls back to HOSTNAME" {
-    const a = testing.allocator;
-    var env_map = std.process.Environ.Map.init(a);
-    defer env_map.deinit();
-    try env_map.put("SYSTEMNAME", ""); // set-but-empty must not win
-    try env_map.put("HOSTNAME", "jrlogin01.jureca");
-
-    const id = try getSystemHostname(a, testing.io, &env_map);
-    defer a.free(id);
-    try testing.expectEqualStrings("jrlogin01.jureca", id);
 }
 
 test "fromCommand trims output and rejects empty/failed runs" {

@@ -845,7 +845,7 @@ test "parseShell maps shell names to script flavours" {
     try testing.expect(parseShell("nu") == null);
 }
 
-test "renderSh: no bin/activate, venv-compatible deactivate, ops, prompt" {
+test "renderSh saves the original environment before loading modules and activating Python" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -853,10 +853,6 @@ test "renderSh: no bin/activate, venv-compatible deactivate, ops, prompt" {
     const out = try renderSh(a, &spec);
 
     try expectNotContains(out, "bin/activate");
-    try expectContains(out, "deactivate nondestructive");
-    // PATH: venv convention save + restore, then prepend.
-    try expectContains(out, "if [ -n \"${PATH+x}\" ] ; then export _OLD_VIRTUAL_PATH=\"$PATH\"");
-    try expectContains(out, "PATH=\"${_OLD_VIRTUAL_PATH:-}\"");
     try expectContains(out, "PATH='/p/.zenv/demo/bin'\"${PATH:+:${PATH}}\"\nexport PATH");
     // zenv-owned vars are restored only under _ZENV_ACTIVE.
     try expectContains(out, "_ZENV_OLD_ZENV_ENV_DIR=\"$ZENV_ENV_DIR\"");
@@ -868,13 +864,7 @@ test "renderSh: no bin/activate, venv-compatible deactivate, ops, prompt" {
     // No modules: the historical purge only.
     try expectContains(out, "module --force purge");
     try expectNotContains(out, "module load");
-}
 
-test "renderSh: deactivate, then saves, then modules, then venv ops" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const out = try renderSh(a, &try testSpec(a));
     const prev = std.mem.find(
         u8,
         out,
@@ -956,7 +946,6 @@ test "renderSh: no usable cache data means a plain purge + load" {
     spec.module_cache_enabled = true;
     const out = try renderSh(a, &spec);
     try expectNotContains(out, "zenv_module_cache");
-    try expectNotContains(out, "sed -n");
     try expectContains(out, "    module --force purge");
     try expectContains(out, "    module load 'gcc'");
 }

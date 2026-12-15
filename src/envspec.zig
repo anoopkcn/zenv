@@ -546,50 +546,19 @@ test "venvOps mirrors bin/activate + activate.sh exports, in order" {
     try testing.expectEqual(@as(usize, 4), no_prompt.len);
 }
 
-test "plainOps puts bin/ on PATH without the venv variables" {
+test "a Python-free environment adds only its bin directory and ZENV_ENV_DIR" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const ops = try plainOps(arena.allocator(), "/p/.zenv/demo");
-    try testing.expectEqual(@as(usize, 2), ops.len);
-    try testing.expectEqual(OpKind.prepend, ops[0].op);
-    try testing.expectEqualStrings("PATH", ops[0].name);
-    try testing.expectEqualStrings("/p/.zenv/demo/bin", ops[0].value);
-    try testing.expectEqualStrings("ZENV_ENV_DIR", ops[1].name);
-    for (ops) |op| try testing.expect(
-        !std.mem.startsWith(
-            u8,
-            op.name,
-            "VIRTUAL_ENV",
-        ) and !std.mem.startsWith(u8, op.name, "PYTHON"),
-    );
-}
-
-test "build picks plainOps for a Python-free env" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    var cfg = config.Env.init(arena.allocator());
+    const a = arena.allocator();
+    var cfg = config.Env.init(a);
     cfg.python = false;
-    const spec = try build(
-        arena.allocator(),
-        testing.io,
-        &cfg,
-        "demo",
-        "/p/.zenv/demo",
-        "/p",
-        null,
-    );
+    const spec = try build(a, testing.io, &cfg, "demo", "/p/.zenv/demo", "/p", null);
     try testing.expectEqual(@as(usize, 2), spec.ops.len);
-    cfg.python = true;
-    const with_python = try build(
-        arena.allocator(),
-        testing.io,
-        &cfg,
-        "demo",
-        "/p/.zenv/demo",
-        "/p",
-        null,
-    );
-    try testing.expectEqualStrings("VIRTUAL_ENV", with_python.ops[0].name);
+    try testing.expectEqual(OpKind.prepend, spec.ops[0].op);
+    try testing.expectEqualStrings("PATH", spec.ops[0].name);
+    try testing.expectEqualStrings("/p/.zenv/demo/bin", spec.ops[0].value);
+    try testing.expectEqualStrings("ZENV_ENV_DIR", spec.ops[1].name);
+    try testing.expectEqualStrings("/p/.zenv/demo", spec.ops[1].value);
 }
 
 test "build drops a module cache captured for another module list" {
@@ -615,18 +584,6 @@ test "build drops a module cache captured for another module list" {
     try testing.expect((try build(a, io, &cfg, "demo", venv, "/p", null)).module_cache != null);
     cfg.modules.items[0] = "Clang";
     try testing.expect((try build(a, io, &cfg, "demo", venv, "/p", null)).module_cache == null);
-}
-
-test "expandValue replaces only the two zenv directories" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const out = try expandValue(
-        arena.allocator(),
-        "${ZENV_PROJECT_DIR}/data:${ZENV_ENV_DIR}/bin:$HOME/${OTHER}:${ZENV_ENV_DIR}",
-        "/p/.zenv/demo",
-        "/p",
-    );
-    try testing.expectEqualStrings("/p/data:/p/.zenv/demo/bin:$HOME/${OTHER}:/p/.zenv/demo", out);
 }
 
 test "build keeps the user site out of a container env, before the env's own entries" {
@@ -655,14 +612,14 @@ test "build appends env entries after the venv ops, expanded" {
     defer arena.deinit();
     const a = arena.allocator();
     var cfg = config.Env.init(a);
-    try cfg.env.append(a, .{ .name = "DATA", .value = "${ZENV_PROJECT_DIR}/data" });
+    try cfg.env.append(a, .{ .name = "DATA", .value = "${ZENV_PROJECT_DIR}/data:${ZENV_ENV_DIR}/bin:$HOME/${OTHER}:${ZENV_ENV_DIR}" });
     try cfg.env.append(a, .{ .name = "PATH", .value = "${ZENV_ENV_DIR}/tools", .kind = .prepend });
     const spec = try build(a, testing.io, &cfg, "demo", "/p/.zenv/demo", "/p", null);
     const n = spec.ops.len;
     try testing.expectEqualStrings("VIRTUAL_ENV", spec.ops[0].name);
     try testing.expectEqualStrings("DATA", spec.ops[n - 2].name);
     try testing.expectEqual(OpKind.set, spec.ops[n - 2].op);
-    try testing.expectEqualStrings("/p/data", spec.ops[n - 2].value);
+    try testing.expectEqualStrings("/p/data:/p/.zenv/demo/bin:$HOME/${OTHER}:/p/.zenv/demo", spec.ops[n - 2].value);
     try testing.expectEqual(OpKind.prepend, spec.ops[n - 1].op);
     try testing.expectEqualStrings("/p/.zenv/demo/tools", spec.ops[n - 1].value);
     // Activation needs no shell for them: `zenv run` keeps the direct launch.

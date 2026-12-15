@@ -147,25 +147,17 @@ fn within(child: []const u8, parent: []const u8) bool {
 // ============================ Tests ============================
 const testing = std.testing;
 
-test "venvPath anchors a relative base_dir at the project dir" {
+test "venvPath anchors only relative base directories at the project" {
     const a = testing.allocator;
-    const p = try venvPath(a, "/proj", "zenv", "test");
-    defer a.free(p);
-    try testing.expectEqualStrings("/proj/zenv/test", p);
-}
-
-test "venvPath leaves an absolute base_dir alone" {
-    const a = testing.allocator;
-    const p = try venvPath(a, "/proj", "/data/envs", "test");
-    defer a.free(p);
-    try testing.expectEqualStrings("/data/envs/test", p);
-}
-
-test "venvPath normalizes a trailing slash on base_dir" {
-    const a = testing.allocator;
-    const p = try venvPath(a, "/proj", "zenv/", "test");
-    defer a.free(p);
-    try testing.expectEqualStrings("/proj/zenv/test", p);
+    for ([_][2][]const u8{
+        .{ "zenv", "/proj/zenv/test" },
+        .{ "zenv/", "/proj/zenv/test" },
+        .{ "/data/envs", "/data/envs/test" },
+    }) |case| {
+        const actual = try venvPath(a, "/proj", case[0], "test");
+        defer a.free(actual);
+        try testing.expectEqualStrings(case[1], actual);
+    }
 }
 
 test "envDirOverlap refuses the project dir and zenv's own state" {
