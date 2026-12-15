@@ -419,11 +419,18 @@ fn pathOption(line: []const u8) ?PathOption {
     return null;
 }
 
+pub fn requirementValue(line: []const u8) []const u8 {
+    for (line, 0..) |c, i| {
+        if (c == '#' and (i == 0 or std.ascii.isWhitespace(line[i - 1]))) return std.mem.trimEnd(u8, line[0..i], " \t");
+    }
+    return line;
+}
+
 pub fn includePath(raw: []const u8) ?[]const u8 {
     const line = std.mem.trimStart(u8, raw, " \t");
     const opt = pathOption(line) orelse return null;
     if (!opt.include) return null;
-    const value = std.mem.trim(u8, opt.value[0 .. std.mem.find(u8, opt.value, " #") orelse opt.value.len], " \t'\"");
+    const value = std.mem.trim(u8, requirementValue(opt.value), " \t'\"");
     if (value.len == 0 or std.mem.find(u8, value, "://") != null) return null;
     return value;
 }

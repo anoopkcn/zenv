@@ -182,7 +182,7 @@ widget<2
 widget[extra]
 widget<2
 split==1 ; python_version < '3.10'
-split==2 ; python_version >= '3.10'
+split==2 ; python_version >= '3.10'  # keep this note
 REQ
 echo '--constraint=constraints.txt' >nested.txt
 echo 'pinned==1' >constraints.txt
@@ -192,6 +192,20 @@ test "$(wc -l <.zenv/pkg/requirements.txt)" -eq 6
 echo 'pinned==2' >constraints.txt
 "$zenv" run pkg true
 test "$(wc -l <builds)" -eq 3
+"$zenv" add pkg "split==3 ; python_version >= '3.10'" >log
+for file in requirements.txt .zenv/pkg/requirements.txt; do
+    grep -q '^split==1' "$file"
+    grep -q '^split==3' "$file"
+    if grep -q '^split==2' "$file"; then exit 1; fi
+done
+grep -q '^split==3 .*  # keep this note$' requirements.txt
+printf '%s\n' 'locked==1 \' '    --hash=sha256:123' >>requirements.txt
+cp requirements.txt original
+cp "$CALLS" before-add
+reject add pkg locked==2 --dry-run
+cmp before-add "$CALLS"
+cmp original requirements.txt
+"$zenv" setup pkg --uv >log
 mv .zenv/pkg/pyvenv.cfg old
 reject run pkg touch escaped
 test ! -e escaped
@@ -205,6 +219,38 @@ done
 grep -q Pretty "$JUPYTER_DATA_DIR/kernels/custom/kernel.json"
 echo broken >"$JUPYTER_DATA_DIR/kernels/zenv-renamed/kernel.json"
 reject setup renamed --uv --jupyter
+
+cat >zenv.json <<JSON
+{"pkg":{"target_machines":["*"],"fallback_python":"$python","dependency_file":"pyproject.toml"}}
+JSON
+cat >pyproject.toml <<'TOML'
+[project]
+dependencies = ["widget"]
+[dependency-groups]
+dev = [{include-group = "test-utils"}]
+test-utils = [
+    {include-group = "base"}
+]
+base = ["widget"]
+[tool.test]
+empty = {}
+TOML
+"$zenv" setup pkg --uv --group dev >log
+"$zenv" add pkg test-utils --group dev >log
+grep -Fq '{include-group = "test-utils"}, "test-utils"' pyproject.toml
+"$zenv" add pkg extra --group test_utils >log
+grep -Fq '{include-group = "base"},' pyproject.toml
+test "$(grep -c '^test[-_]utils' pyproject.toml)" -eq 1
+reject setup pkg --uv --editable
+printf '%s\n' '[project]' 'dynamic = ["dependencies"]' >pyproject.toml
+cp pyproject.toml original
+cp "$CALLS" before-add
+reject add pkg widget --dry-run
+cmp before-add "$CALLS"
+cmp original pyproject.toml
+printf '%s\n' '[tool.demo]' >pyproject.toml
+"$zenv" add pkg widget --dry-run >log
+grep -q 'Would record .*zenv.json (dependencies)' log
 
 cat >zenv.json <<JSON
 {"hook":{"target_machines":["*"],"fallback_python":"$python","dependency_file":"requirements.txt","setup":{"commands":["echo changed >requirements.txt"]}}}

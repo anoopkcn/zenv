@@ -1460,6 +1460,13 @@ pub fn handleRun(
     }
 }
 
+fn lockRecord(ctx: Ctx, config_path: []const u8, target: sources.Record) !?Io.File {
+    const file = target.file() orelse return null;
+    if (runtime.lexists(ctx.io, file) and !runtime.isFile(ctx.io, file)) return error.InvalidPath;
+    if (std.mem.eql(u8, try paths.canonical(ctx.arena, ctx.io, file), try paths.canonical(ctx.arena, ctx.io, config_path))) return error.InvalidPath;
+    return try runtime.lockPath(ctx, file);
+}
+
 /// `zenv add <name|id|.> <package> [--dev | --group <name>] [--zenv] [--uv|--pip]`
 /// Installs `<package>` into the environment's venv and records it in the right
 /// manifest. Install happens FIRST; the manifest is only updated on success.
@@ -1492,10 +1499,13 @@ pub fn handleAdd(
     const group = try addGroup(allocator, io, args, flags);
 
     const ref = try resolve(ctx, registry, env_id);
-    const entry = registry.get(ref);
+    var entry = registry.get(ref);
     const env_name = entry.env_name;
     const project_dir = entry.project_dir;
 
+    if (!flags.dry_run) {
+        entry = try autosetup.currentEntry(ctx, entry);
+    } else try ownership.check(ctx, entry.venv_path, project_dir, env_name, false);
     // The environment must already be built (its activation script exists).
     const activate_path = try Io.Dir.path.join(
         allocator,
@@ -1518,6 +1528,8 @@ pub fn handleAdd(
     // it must be usable before anything is installed.
     const zenv_json_path = try Io.Dir.path.join(allocator, &.{ project_dir, "zenv.json" });
     defer allocator.free(zenv_json_path);
+    const config_lock = try runtime.lockPath(ctx, zenv_json_path);
+    defer config_lock.close(io);
     var file = try validation.load(allocator, io, zenv_json_path, ctx.getEnv("HOME"), .loud);
     defer file.deinit(allocator);
     const env_config = file.project.getEnvironment(env_name) orelse {
@@ -1545,8 +1557,16 @@ pub fn handleAdd(
         );
         return error.NoPython;
     }
+    const record = try sources.recordTarget(allocator, io, project_dir, dep_file, group, flags.zenv_only);
+    const manifest_lock = try lockRecord(ctx, zenv_json_path, record);
+    defer if (manifest_lock) |lock| lock.close(io);
+    const edit = try sources.prepareAdd(ctx, zenv_json_path, env_name, record, package);
     // A container env installs inside its image (its bin/python points there).
     if (try launch.containerOf(ctx, entry.venv_path) != null) {
+        if (autosetup.disabled(ctx)) {
+            output.printError(io, "Adding to a container requires rebuilding. Unset ZENV_NO_AUTO_SETUP first.", .{});
+            return error.ArgsError;
+        }
         if (flags.dry_run) {
             output.printError(
                 io,
@@ -1555,46 +1575,20 @@ pub fn handleAdd(
             );
             return error.ArgsError;
         }
-        const record = try sources.recordTarget(
-            allocator,
-            io,
-            project_dir,
-            dep_file,
-            group,
-            flags.zenv_only,
-        );
-        return addByRebuild(ctx, entry, zenv_json_path, record, package);
+        return addByRebuild(ctx, entry, edit, record, package);
     }
-    // Python was just turned on for an env built without it: build the venv
-    // first (zenv.json changed, so the gate rebuilds).
+    const env_lock = try runtime.lockPath(ctx, entry.venv_path);
+    defer env_lock.close(io);
+    if (try launch.containerOf(ctx, entry.venv_path) != null) return error.EnvironmentChanged;
     if (!try venvHasPython(allocator, io, entry.venv_path)) {
-        // A dry run changes nothing, so it cannot build the venv first.
-        if (!flags.dry_run) try autosetup.ensureUpToDate(ctx, entry);
-        if (!try venvHasPython(allocator, io, entry.venv_path)) {
-            output.printError(
-                io,
-                "Environment '{s}' has no Python venv yet. Run 'zenv setup {s}' first.",
-                .{ env_name, env_name },
-            );
-            return error.NoPython;
-        }
+        output.printError(io, "Environment '{s}' has no Python venv yet. Run 'zenv setup {s}' first.", .{ env_name, env_name });
+        return error.NoPython;
     }
-
-    // Where the package will be recorded, settled before installing so a
-    // group that cannot be recorded installs nothing.
-    const record = try sources.recordTarget(
-        allocator,
-        io,
-        project_dir,
-        dep_file,
-        group,
-        flags.zenv_only,
-    );
-
     const uv = try envbuild.resolveUv(ctx, addInstaller(allocator, io, flags, entry.venv_path));
     if (flags.dry_run) {
         try installPackage(ctx, entry.venv_path, project_dir, package, uv, true);
-        output.print(io, "Would record '{s}' in {s}.", .{ package, try record.describe(allocator) });
+        const destination: sources.Record = if (record == .pyproject and std.mem.eql(u8, edit.path, zenv_json_path)) .{ .zenv_json = false } else record;
+        output.print(io, "Would record '{s}' in {s}.", .{ package, try destination.describe(allocator) });
         output.print(io, "Dry run: nothing was installed or recorded.", .{});
         return;
     }
@@ -1605,11 +1599,7 @@ pub fn handleAdd(
 
     // 1. Install into the venv (only persist below if this succeeds).
     try installPackage(ctx, entry.venv_path, project_dir, package, uv, false);
-    // The venv's record of its requirements; the next add resolves with it.
-    envbuild.recordAdded(allocator, io, entry.venv_path, package) catch {};
-
-    // 2. Persist to the appropriate manifest.
-    sources.record(allocator, io, zenv_json_path, env_name, record, package) catch |err| {
+    edit.apply(ctx) catch |err| {
         output.printError(
             io,
             "'{s}' is installed in '{s}', but recording it failed: {t}. Add it to the manifest by hand.",
@@ -1617,6 +1607,8 @@ pub fn handleAdd(
         );
         return error.RecordFailed;
     };
+    try envbuild.recordAdded(allocator, io, entry.venv_path, package);
+    output.print(io, "Recorded in {s}.", .{edit.path});
     // A package in a dependency group survives rebuilds only if they install
     // the group, so the build record now replays it.
     if (record.group()) |g| if (change.replayGroup(ctx, g)) output.print(
@@ -1754,9 +1746,10 @@ fn installPackage(
     };
     // uv is resolved on zenv's own PATH, as setup does: an activate.sh launch
     // purges modules, which would drop a uv that a module provides.
-    const command: []const u8 = uv orelse "python";
+    const python_path = try Io.Dir.path.join(ctx.arena, &.{ venv_path, "bin", "python" });
+    const command: []const u8 = uv orelse python_path;
     const cmd_args: []const []const u8 = if (uv != null)
-        (if (dry_run) &.{ "pip", "install", "--dry-run", package } else &.{ "pip", "install", package })
+        (if (dry_run) &.{ "pip", "install", "--python", python_path, "--dry-run", package } else &.{ "pip", "install", "--python", python_path, package })
     else if (dry_run)
         // pip's own dry run does not say what it would uninstall.
         &.{ "-c", pip_dry_run, package }
@@ -1857,45 +1850,18 @@ fn addGroup(allocator: Allocator, io: Io, args: []const []const u8, flags: Flags
 /// (`autosetup.ensureUpToDate`), which resolves it against the image's packages
 /// like any dependency. A failed rebuild restores the manifest and the build
 /// record, so the package is not left recorded.
-fn addByRebuild(
-    ctx: Ctx,
-    entry: *const Registry.Entry,
-    zenv_json_path: []const u8,
-    record: sources.Record,
-    package: []const u8,
-) !void {
-    const a = ctx.arena;
+fn addByRebuild(ctx: Ctx, entry: *const Registry.Entry, edit: manifest.Edit, record: sources.Record, package: []const u8) !void {
     const io = ctx.io;
-    const cwd = Io.Dir.cwd();
-    // Every manifest the add may change (pyproject falls back to zenv.json), as it was.
-    var files: std.ArrayList([]const u8) = .empty;
-    try files.append(a, zenv_json_path);
-    if (record.file()) |f| try files.append(a, f);
-    const saved = try a.alloc(?[]const u8, files.items.len);
-    for (files.items, saved) |path, *s| {
-        s.* = cwd.readFileAlloc(io, path, a, .limited(64 * 1024 * 1024)) catch null;
-    }
-    const restore = struct {
-        fn all(io_: Io, paths_: []const []const u8, contents: []const ?[]const u8) void {
-            for (paths_, contents) |path, content| {
-                if (content) |data| {
-                    Io.Dir.cwd().writeFile(io_, .{ .sub_path = path, .data = data }) catch {};
-                } else Io.Dir.cwd().deleteFile(io_, path) catch {};
-            }
-        }
-    }.all;
     var change = try autosetup.Change.begin(ctx, entry);
-
-    sources.record(a, io, zenv_json_path, entry.env_name, record, package) catch |err| {
-        restore(io, files.items, saved);
-        output.printError(io, "Recording '{s}' failed: {t}.", .{ package, err });
-        return error.RecordFailed;
-    };
+    try edit.apply(ctx);
     // The rebuild installs a dependency group only if it replays it.
     if (record.group()) |g| _ = change.replayGroup(ctx, g);
     autosetup.ensureUpToDate(ctx, entry) catch |err| {
-        restore(io, files.items, saved);
         change.abort(ctx);
+        edit.restore(ctx) catch |restore_error| {
+            output.printError(io, "Rebuild failed and {s} could not be restored ({t}).", .{ edit.path, restore_error });
+            return error.RecordFailed;
+        };
         output.printError(
             io,
             "Installing '{s}' in the container image failed; the manifest is unchanged.",

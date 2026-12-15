@@ -102,7 +102,7 @@ pub fn run(c: Ctx, options: Options) !void {
     info(c, "Setting up environment '{s}' in '{s}'...", .{ opts.env_name, opts.venv_dir });
     const reqs = (try deps.validateDependencies(a, c.io, opts.deps, opts.env_name)).items;
     // A Python-free env installs nothing, so it gets no requirements.txt.
-    if (opts.env_config.python) try writeRequirements(c, opts.venv_dir, reqs);
+    if (opts.env_config.python) try writeRecord(a, c.io, opts.venv_dir, reqs);
 
     banner(c, "started");
 
@@ -2015,11 +2015,7 @@ pub fn addWithModules(
     const pkgs = try scanPythonPath(a, c.io, env.get("PYTHONPATH") orelse "");
     if (pkgs.len == 0) return false;
 
-    var reqs: std.ArrayList([]const u8) = .empty;
-    for (try readRecord(a, c.io, venv_dir)) |line| {
-        if (!deps.samePackage(line, package)) try reqs.append(a, line);
-    }
-    try reqs.append(a, package);
+    const reqs = try withPackage(a, c.io, venv_dir, package);
 
     // uv runs without PYTHONPATH, as in setup.
     var uv_env = try env.clone(a);
@@ -2030,22 +2026,28 @@ pub fn addWithModules(
         .env_name = "",
         .venv_dir = venv_dir,
         .project_dir = project_dir,
-        .deps = reqs.items,
+        .deps = reqs,
         .flags = flags,
         .uv = uv,
     };
-    const plan = try planInstall(a, reqs.items, pkgs, false);
+    const plan = try planInstall(a, reqs, pkgs, false);
     const venv_python = try Io.Dir.path.join(a, &.{ venv_dir, "bin", "python" });
     try installRequirements(c, opts, venv_python, &uv_env, plan, pkgs, .modules);
     return true;
 }
 
-/// The requirement lines of `<venv_dir>/requirements.txt`, the record of
-/// what setup (and `zenv add` since) installed. Empty when there is none.
+pub fn writeRecord(a: Allocator, io: Io, venv_dir: []const u8, lines: []const []const u8) !void {
+    const path = try Io.Dir.path.join(a, &.{ venv_dir, "requirements.txt" });
+    const text = if (lines.len == 0) "# No valid dependencies found\n" else try linesOf(a, lines);
+    try runtime.writeFileAtomic(io, path, text, .{});
+}
+
 fn readRecord(a: Allocator, io: Io, venv_dir: []const u8) ![]const []const u8 {
     const path = try Io.Dir.path.join(a, &.{ venv_dir, "requirements.txt" });
-    const text = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 * 1024 * 1024)) catch
-        return &.{};
+    const text = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 * 1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => return &.{},
+        else => return err,
+    };
     var lines: std.ArrayList([]const u8) = .empty;
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |raw| {
@@ -2055,16 +2057,21 @@ fn readRecord(a: Allocator, io: Io, venv_dir: []const u8) ![]const []const u8 {
     return lines.items;
 }
 
-/// Records `package` in `<venv_dir>/requirements.txt`, replacing an earlier
-/// line for the same package, so the next `zenv add` resolves with it.
-pub fn recordAdded(a: Allocator, io: Io, venv_dir: []const u8, package: []const u8) !void {
+fn withPackage(a: Allocator, io: Io, venv_dir: []const u8, package: []const u8) ![]const []const u8 {
     var lines: std.ArrayList([]const u8) = .empty;
+    var replaced = false;
     for (try readRecord(a, io, venv_dir)) |line| {
-        if (!deps.samePackage(line, package)) try lines.append(a, line);
+        if (!replaced and deps.samePackageAndMarker(deps.requirementValue(line), package)) {
+            try lines.append(a, package);
+            replaced = true;
+        } else try lines.append(a, line);
     }
-    try lines.append(a, package);
-    const path = try Io.Dir.path.join(a, &.{ venv_dir, "requirements.txt" });
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = try linesOf(a, lines.items) });
+    if (!replaced) try lines.append(a, package);
+    return lines.items;
+}
+
+pub fn recordAdded(a: Allocator, io: Io, venv_dir: []const u8, package: []const u8) !void {
+    try writeRecord(a, io, venv_dir, try withPackage(a, io, venv_dir, package));
 }
 
 /// Drops `package` from `<venv_dir>/requirements.txt`, so the next
@@ -2087,35 +2094,17 @@ fn linesOf(a: Allocator, lines: []const []const u8) ![]const u8 {
     return text.written();
 }
 
-/// Writes the validated dependencies to `<venv_dir>/requirements.txt`, the
-/// record of what setup installed.
-fn writeRequirements(c: Ctx, venv_dir: []const u8, reqs: []const []const u8) !void {
-    const path = try Io.Dir.path.join(c.arena, &.{ venv_dir, "requirements.txt" });
-    info(c, "Writing {d} validated dependencies to {s}", .{ reqs.len, path });
-    const text = if (reqs.len > 0) try linesOf(c.arena, reqs) else blk: {
-        warn(
-            c,
-            "No valid dependencies found! Writing only a comment to requirements file.",
-            .{},
-        );
-        break :blk "# No valid dependencies found\n";
-    };
-    try Io.Dir.cwd().writeFile(c.io, .{ .sub_path = path, .data = text });
-    info(c, "Created requirements file: {s}", .{path});
-}
-
 fn installEditable(c: Ctx, opts: Options, venv_python: []const u8, env: *const Map) !void {
     info(c, "Installing the project as an editable package", .{});
     const join = Io.Dir.path.join;
     if (!runtime.isFile(c.io, try join(c.arena, &.{ opts.project_dir, "setup.py" })) and
         !runtime.isFile(c.io, try join(c.arena, &.{ opts.project_dir, "pyproject.toml" })))
     {
-        warn(
+        return fail(
             c,
-            "No setup.py or pyproject.toml found in {s}; skipping editable install.",
+            "No setup.py or pyproject.toml found in {s}.",
             .{opts.project_dir},
         );
-        return;
     }
     const args: []const []const u8 = &.{ "--editable", ".", "--no-deps" };
     const argv = try installerArgv(c.arena, venv_python, opts.uv, opts.flags.no_cache, opts.box != null, args);
@@ -2123,9 +2112,9 @@ fn installEditable(c: Ctx, opts: Options, venv_python: []const u8, env: *const M
     if (t.success()) {
         info(c, "Installed the project as an editable package", .{});
     } else {
-        warn(
+        return fail(
             c,
-            "Editable install failed; check setup.py / pyproject.toml. Continuing without it.",
+            "Editable install failed. Check setup.py or pyproject.toml.",
             .{},
         );
     }
@@ -2601,7 +2590,7 @@ test "useHostUvSettings replaces the image's UV_* with the host's" {
     try testing.expectEqualStrings("/home/me", env.get("HOME").?);
 }
 
-test "recordAdded replaces the package's earlier line; recordRemoved drops it" {
+test "recordAdded replaces the matching pin and leaves other markers alone" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2624,11 +2613,11 @@ test "recordAdded replaces the package's earlier line; recordRemoved drops it" {
     try testing.expectEqualStrings("numpy>=1.26", lines[0]);
     try testing.expectEqualStrings("requests>=2.30", lines[1]);
 
-    try recordRemoved(a, io, root, "Numpy>=2");
-    try recordRemoved(a, io, root, "absent");
+    try recordAdded(a, io, root, "numpy>=2 ; python_version >= '3.12'");
     const left = try readRecord(a, io, root);
-    try testing.expectEqual(@as(usize, 1), left.len);
-    try testing.expectEqualStrings("requests>=2.30", left[0]);
+    try testing.expectEqual(@as(usize, 3), left.len);
+    try testing.expectEqualStrings("numpy>=1.26", left[0]);
+    try testing.expectEqualStrings("numpy>=2 ; python_version >= '3.12'", left[2]);
 }
 
 test "compileArgv resolves for the venv's Python under the constraints" {

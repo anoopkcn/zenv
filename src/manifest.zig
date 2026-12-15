@@ -7,10 +7,6 @@
 //!   - zenv.json          : JSONC; a text edit at spans found by `jsonc`, so
 //!                          comments and layout stay.
 //!
-//! De-duplication is by bare package name (case-insensitive) via
-//! `deps.samePackage`: re-adding a package replaces its spec (so the pin
-//! updates) instead of appending a duplicate.
-//!
 //! Each writer has a `removeFrom...` counterpart for `zenv remove`, which
 //! takes every entry for the package out of the same place and reports
 //! whether there was one.
@@ -21,6 +17,7 @@ const Io = std.Io;
 const json = std.json;
 const Value = json.Value;
 const runtime = @import("runtime.zig");
+const output = @import("output.zig");
 const deps = @import("deps.zig");
 const jsonc = @import("jsonc.zig");
 
@@ -61,25 +58,25 @@ pub const Removal = enum { check, remove };
 /// Appends `spec` to the requirements file at `path` (creating it if absent),
 /// or replaces the existing line for the same package. Preserves all other
 /// lines (comments, blanks, ordering) verbatim.
-pub fn addToRequirementsTxt(
+pub fn addToRequirementsTxt(allocator: Allocator, io: Io, path: []const u8, spec: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const edit = try prepareRequirements(arena.allocator(), io, path, spec);
+    try runtime.writeManifest(io, path, edit.updated);
+}
+
+pub fn prepareRequirements(
     allocator: Allocator,
     io: Io,
     path: []const u8,
     spec: []const u8,
-) !void {
-    const content = Io.Dir.cwd().readFileAlloc(
-        io,
-        path,
-        allocator,
-        .limited(max_file_size),
-    ) catch |err| switch (err) {
-        error.FileNotFound => try allocator.dupe(u8, ""),
+) !Edit {
+    const original = Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(max_file_size)) catch |err| switch (err) {
+        error.FileNotFound => null,
         else => return err,
     };
-    defer allocator.free(content);
-
+    const content = original orelse "";
     var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(allocator);
 
     var replaced = false;
     var it = std.mem.splitScalar(u8, content, '\n');
@@ -89,15 +86,14 @@ pub fn addToRequirementsTxt(
         if (it.peek() == null and line.len == 0) break;
 
         const trimmed = std.mem.trim(u8, line, " \t\r");
-        const is_entry = trimmed.len > 0 and trimmed[0] != '#';
-        if (is_entry and !replaced and deps.samePackage(trimmed, spec)) {
+        const value = deps.requirementValue(trimmed);
+        if ((std.mem.endsWith(u8, value, "\\") or std.mem.find(u8, value, "--hash") != null) and deps.samePackage(value, spec)) {
+            output.printError(io, "Cannot replace a continued or hashed requirement in {s}. Edit the full entry and its hashes together.", .{path});
+            return error.RecordFailed;
+        }
+        if (!replaced and deps.samePackageAndMarker(value, spec)) {
             try out.appendSlice(allocator, spec);
-            // Keep an inline comment (`pkg==1.0  # why`); pip needs the
-            // whitespace before '#', so it is kept too.
-            if (std.mem.find(u8, line, " #") orelse std.mem.find(u8, line, "\t#")) |c| {
-                const start = std.mem.trimEnd(u8, line[0 .. c + 1], " \t").len;
-                try out.appendSlice(allocator, std.mem.trimEnd(u8, line[start..], "\r"));
-            }
+            try out.appendSlice(allocator, trimmed[value.len..]);
             replaced = true;
         } else {
             try out.appendSlice(allocator, line);
@@ -110,7 +106,7 @@ pub fn addToRequirementsTxt(
         try out.append(allocator, '\n');
     }
 
-    try runtime.writeFileAtomic(io, path, out.items, .{});
+    return .{ .path = path, .original = original, .updated = out.items };
 }
 
 /// Removes every entry for `package` from the requirements file at `path`,
@@ -194,7 +190,7 @@ pub const ZenvJson = struct {
 
     /// Writes the file back atomically with `edit` applied.
     pub fn write(self: ZenvJson, a: Allocator, io: Io, path: []const u8, edit: jsonc.Edit) !void {
-        try runtime.writeFileAtomic(io, path, try jsonc.apply(a, self.content, edit), .{});
+        try runtime.writeManifest(io, path, try jsonc.apply(a, self.content, edit));
     }
 };
 
@@ -202,18 +198,14 @@ pub const ZenvJson = struct {
 /// array of environment `env_name` inside the zenv.json at `path`. The file is
 /// edited as text, so its comments and layout stay; the target array is
 /// created if it does not yet exist.
-pub fn addToZenvJson(
-    allocator: Allocator,
-    io: Io,
-    path: []const u8,
-    env_name: []const u8,
-    spec: []const u8,
-    dev: bool,
-) !void {
+pub fn addToZenvJson(allocator: Allocator, io: Io, path: []const u8, env_name: []const u8, spec: []const u8, dev: bool) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const a = arena.allocator();
+    const edit = try prepareZenv(arena.allocator(), io, path, env_name, spec, dev);
+    try runtime.writeManifest(io, path, edit.updated);
+}
 
+pub fn prepareZenv(a: Allocator, io: Io, path: []const u8, env_name: []const u8, spec: []const u8, dev: bool) !Edit {
     const file = try ZenvJson.read(a, io, path);
     const env_index = file.root.getIndex(env_name) orelse return error.EnvironmentNotFound;
     const env = file.root.values()[env_index];
@@ -229,9 +221,8 @@ pub fn addToZenvJson(
         // A value of the wrong type is replaced.
         const deps_value = env.object.values()[i];
         if (deps_value != .array) break :edit .{ .span = span, .text = array };
-        // De-dup by package name: replace an existing spec, else append.
         for (deps_value.array.items, 0..) |item, j| {
-            if (item == .string and deps.samePackage(item.string, spec)) break :edit .{
+            if (item == .string and deps.samePackageAndMarker(item.string, spec)) break :edit .{
                 .span = (try jsonc.items(a, file.text, span))[j],
                 .text = quoted,
             };
@@ -244,7 +235,7 @@ pub fn addToZenvJson(
         env_span,
         try std.mem.concat(a, u8, &.{ "\"", key, "\": ", array }),
     );
-    try file.write(a, io, path, edit);
+    return .{ .path = path, .original = file.content, .updated = try jsonc.apply(a, file.content, edit) };
 }
 
 /// Removes every entry for `package` from the `dependencies` (or
@@ -346,35 +337,13 @@ fn reindent(a: Allocator, entry: []const u8, unit: []const u8) ![]const u8 {
 // pyproject.toml
 // =======================================================================
 
-/// Records `spec` in pyproject.toml. Runtime deps (`group == null`) go to
-/// `[project].dependencies` (PEP 621); a named group to
-/// `[dependency-groups].<group>` (PEP 735), whose name must be a bare TOML key.
-/// Returns false when the runtime target can't be located/created (no `[project]`
-/// table) so the caller can fall back to zenv.json; group targets are always
-/// created if missing. The edit is textual to preserve comments, key order, and
-/// unrelated tables (zig-toml has no serializer to round-trip through).
-pub fn addToPyproject(
-    allocator: Allocator,
-    io: Io,
-    path: []const u8,
-    spec: []const u8,
-    group: ?[]const u8,
-) !bool {
-    const content = Io.Dir.cwd().readFileAlloc(
-        io,
-        path,
-        allocator,
-        .limited(max_file_size),
-    ) catch |err| switch (err) {
-        error.FileNotFound => try allocator.dupe(u8, ""),
+pub fn preparePyproject(a: Allocator, io: Io, path: []const u8, spec: []const u8, group: ?[]const u8) !?Edit {
+    const original = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(max_file_size)) catch |err| switch (err) {
+        error.FileNotFound => null,
         else => return err,
     };
-    defer allocator.free(content);
-
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-
+    const content = original orelse "";
+    try checkPyproject(a, io, path, content, group);
     const section: []const u8 = if (group != null) "dependency-groups" else "project";
     const key: []const u8 = group orelse "dependencies";
 
@@ -385,15 +354,41 @@ pub fn addToPyproject(
         key,
         spec,
         group != null,
-    )) orelse return false;
-    try runtime.writeFileAtomic(io, path, new_content, .{});
-    return true;
+    )) orelse return null;
+    try checkPyproject(a, io, path, new_content, group);
+    return .{ .path = path, .original = original, .updated = new_content };
 }
 
-/// Removes every entry for `package` from the array `addToPyproject` records
-/// into: `[project].dependencies`, or `[dependency-groups].<group>`. Returns
-/// whether there was one; false for a missing file, table or key. The array
-/// stays, even when left empty.
+fn checkPyproject(a: Allocator, io: Io, path: []const u8, content: []const u8, group: ?[]const u8) !void {
+    const parsed = try deps.loadProject(a, io, content, path);
+    defer parsed.deinit();
+    if (group) |name| {
+        const groups = parsed.value.get("dependency-groups") orelse return;
+        if (groups != .table) return error.InvalidDependencyGroup;
+        var keys = groups.table.keyIterator();
+        var found = false;
+        while (keys.next()) |key| {
+            if (!deps.sameName(key.*, name)) continue;
+            if (found) {
+                output.printError(io, "Several dependency groups in {s} match '{s}'. Use one spelling.", .{ path, name });
+                return error.RecordFailed;
+            }
+            found = true;
+        }
+    } else {
+        const project = parsed.value.get("project") orelse return;
+        if (project != .table) return error.InvalidPyproject;
+        const dynamic = project.table.get("dynamic") orelse return;
+        if (dynamic != .array) return error.InvalidPyproject;
+        for (dynamic.array.items) |item| {
+            if (item == .string and std.mem.eql(u8, item.string, "dependencies")) {
+                output.printError(io, "{s} declares dynamic dependencies. Use --zenv to record the package in zenv.json.", .{path});
+                return error.RecordFailed;
+            }
+        }
+    }
+}
+
 pub fn removeFromPyproject(
     allocator: Allocator,
     io: Io,
@@ -461,7 +456,7 @@ fn locate(lines: []const []const u8, section: []const u8, key: []const u8) ?Tabl
     }
     const first = start orelse return null;
     const key_line = for (first + 1..end) |i| {
-        if (isKeyLine(std.mem.trim(u8, lines[i], " \t\r"), key)) break i;
+        if (isKeyLine(std.mem.trim(u8, lines[i], " \t\r"), key, std.mem.eql(u8, section, "dependency-groups"))) break i;
     } else null;
     return .{ .start = first, .end = end, .key_line = key_line };
 }
@@ -491,9 +486,10 @@ fn headerName(t: []const u8) []const u8 {
 }
 
 /// True if trimmed line `t` is the `key = ...` assignment for `key`.
-fn isKeyLine(t: []const u8, key: []const u8) bool {
+fn isKeyLine(t: []const u8, key: []const u8, group: bool) bool {
     const lhs, _ = std.mem.cutScalar(u8, t, '=') orelse return false;
-    return std.mem.eql(u8, std.mem.trim(u8, lhs, " \t"), key);
+    const name = std.mem.trim(u8, lhs, " \t'\"");
+    return if (group) deps.sameName(name, key) else std.mem.eql(u8, name, key);
 }
 
 /// Returns the leading-whitespace slice of `line`.
@@ -634,7 +630,8 @@ fn unlistInlineArray(
         const p = std.mem.trim(u8, inner[start..end], " \t");
         start = end + 1;
         if (p.len == 0) continue;
-        const val = if (quotedSpan(p)) |q| p[q.start..q.end] else p;
+        var it = EntryIterator.init(p, 0, p.len);
+        const val = if (it.next()) |q| p[q.start..q.end] else "";
         if (deps.samePackage(val, package)) removed = true else try entries.append(a, p);
     }
     if (!removed) return false;
@@ -738,7 +735,8 @@ fn insertKeyBlock(
     key: []const u8,
     spec: []const u8,
 ) !void {
-    try lines.insert(a, at, try a.print("{s} = [", .{key}));
+    const lhs = if (std.mem.findScalar(u8, key, '.') != null) try tomlString(a, key) else key;
+    try lines.insert(a, at, try a.print("{s} = [", .{lhs}));
     try lines.insert(a, at + 1, try a.print("    {s},", .{try tomlString(a, spec)}));
     try lines.insert(a, at + 2, "]");
 }
@@ -765,8 +763,9 @@ fn editInlineArray(
         const p = std.mem.trim(u8, inner[start..end], " \t");
         start = end + 1;
         if (p.len == 0) continue;
-        const val = if (quotedSpan(p)) |q| p[q.start..q.end] else p;
-        if (!replaced and deps.samePackage(val, spec)) {
+        var it = EntryIterator.init(p, 0, p.len);
+        const val = if (it.next()) |q| p[q.start..q.end] else "";
+        if (!replaced and deps.samePackageAndMarker(val, spec)) {
             try entries.append(a, new_entry);
             replaced = true;
         } else {
@@ -836,9 +835,10 @@ fn editMultilineArray(
         const line = lines.items[i];
         const from = if (i == kl) lb + 1 else 0;
         var entries = EntryIterator.init(line, from, if (i == close) close_col else line.len);
+        const part = std.mem.trimEnd(u8, line[from..entries.to], " \t\r");
+        if (part.len > 0) last = .{ .line = i, .end = from + part.len - 1 };
         while (entries.next()) |q| {
-            last = .{ .line = i, .end = q.end };
-            if (deps.samePackage(line[q.start..q.end], spec)) {
+            if (deps.samePackageAndMarker(line[q.start..q.end], spec)) {
                 lines.items[i] = try a.print(
                     "{s}{s}{s}",
                     .{ line[0 .. q.start - 1], new_entry, line[q.end + 1 ..] },
@@ -878,7 +878,7 @@ fn editMultilineArray(
     if (last) |le| {
         const line = lines.items[le.line];
         const after = line[le.end + 1 ..];
-        if (!std.mem.startsWith(u8, std.mem.trimStart(u8, after, " \t"), ",")) {
+        if (line[le.end] != ',') {
             lines.items[le.line] = try a.print("{s},{s}", .{ line[0 .. le.end + 1], after });
         }
     }
@@ -967,6 +967,19 @@ test "pyproject: appends a runtime dep to a multi-line [project].dependencies" {
     try testing.expect(
         std.mem.find(u8, out, "flask>=3.0").? < std.mem.find(u8, out, "[tool.ruff]").?,
     );
+}
+
+test "pyproject keeps includes when adding and removing a package of the same name" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text = "[dependency-groups]\n\"test-utils\" = [{include-group = \"leaf\"}]\nleaf = [\"widget\"]\n";
+    const added = (try editPyproject(a, text, "dependency-groups", "test_utils", "leaf", true)).?;
+    try testing.expect(std.mem.find(u8, added, "{include-group = \"leaf\"}, \"leaf\"") != null);
+    const removed = (try unlistPyproject(a, added, "dependency-groups", "test.utils", "leaf")).?;
+    try testing.expectEqualStrings(text, removed);
+    const dotted = (try editPyproject(a, text, "dependency-groups", "new.group", "python", true)).?;
+    try testing.expect(std.mem.find(u8, dotted, "\"new.group\" = [") != null);
 }
 
 test "pyproject: replaces an existing runtime dep (updates the pin)" {

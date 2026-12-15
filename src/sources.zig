@@ -1,14 +1,4 @@
 //! An env's dependency sources: the project files its packages come from.
-//!
-//! One module answers the three questions zenv asks about them, so the
-//! answers cannot drift apart:
-//!   - what setup installs (`collect`): zenv.json `dependencies` and
-//!     `dev_dependencies`, the `dependency_file`, the `--group` dependency
-//!     groups, and the project's requires-python;
-//!   - which files the rebuild gate must watch besides the `dependency_file`
-//!     (`readsProjectPyproject`);
-//!   - where `zenv add` records a package (`recordTarget`, `record`), and so
-//!     where `zenv remove` takes it out again (`unrecord`, `recordedIn`).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -305,53 +295,16 @@ pub fn recordTarget(
     return .{ .requirements = .{ .path = path, .label = dep_file.? } };
 }
 
-/// Records the installed `package` where `target` says; `zenv_json_path` is
-/// the project's zenv.json, holding env `env_name`.
-pub fn record(
-    allocator: Allocator,
-    io: Io,
-    zenv_json_path: []const u8,
-    env_name: []const u8,
-    target: Record,
-    package: []const u8,
-) !void {
-    switch (target) {
-        .zenv_json => |dev| {
-            try manifest.addToZenvJson(allocator, io, zenv_json_path, env_name, package, dev);
-            output.print(
-                io,
-                "Recorded in zenv.json ({s}).",
-                .{if (dev) "dev_dependencies" else "dependencies"},
-            );
-        },
-        .requirements => |r| {
-            try manifest.addToRequirementsTxt(allocator, io, r.path, package);
-            output.print(io, "Recorded in {s}.", .{r.label});
-        },
-        .pyproject => |p| {
-            if (try manifest.addToPyproject(allocator, io, p.path, package, p.group)) {
-                if (p.group) |g|
-                    output.print(io, "Recorded in {s} ([dependency-groups].{s}).", .{ p.label, g })
-                else
-                    output.print(io, "Recorded in {s} ([project].dependencies).", .{p.label});
-            } else {
-                // Runtime case with no [project] table: fall back to zenv.json.
-                output.print(
-                    io,
-                    "Could not locate [project] in {s}; recording in zenv.json instead.",
-                    .{p.label},
-                );
-                try manifest.addToZenvJson(allocator, io, zenv_json_path, env_name, package, false);
-            }
-        },
-    }
+pub fn prepareAdd(ctx: Ctx, file: []const u8, name: []const u8, target: Record, package: []const u8) !manifest.Edit {
+    const a = ctx.arena;
+    const io = ctx.io;
+    return switch (target) {
+        .zenv_json => |dev| manifest.prepareZenv(a, io, file, name, package, dev),
+        .requirements => |f| manifest.prepareRequirements(a, io, f.path, package),
+        .pyproject => |p| try manifest.preparePyproject(a, io, p.path, package, p.group) orelse try manifest.prepareZenv(a, io, file, name, package, false),
+    };
 }
 
-/// Removes `package` from where `target` says; `zenv_json_path` is the
-/// project's zenv.json, holding env `env_name`. Returns the place it was
-/// removed from, or null when it is not recorded there. Like `record`, a
-/// runtime package that pyproject.toml does not list is looked for in
-/// zenv.json. With `.check` nothing is written.
 pub fn unrecord(
     allocator: Allocator,
     io: Io,
@@ -559,8 +512,6 @@ test "unrecord removes from the target, and recordedIn names every place" {
     try testing.expectEqualStrings("pyproject.toml ([dependency-groups].demo)", places[3].where);
     try testing.expectEqualStrings("--group demo", places[3].flags);
 
-    // A runtime package pyproject.toml lacks is taken from zenv.json, where
-    // `record` puts one when there is no [project] table.
     const runtime_target = try recordTarget(a, io, dir, "pyproject.toml", null, false);
     const idna = (try unrecord(a, io, zenv_json, "e", runtime_target, "idna", .remove)).?;
     try testing.expectEqualStrings("zenv.json (dependencies)", try idna.describe(a));

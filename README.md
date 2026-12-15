@@ -158,6 +158,8 @@ zenv add myenv pytest --dev
 
 zenv installs packages with [uv](https://docs.astral.sh/uv/) when uv is installed, and with pip otherwise.
 
+When you add a new pin, zenv preserves pins for other environment markers. Edit continued or hashed requirements in their file so you can update the associated hashes. For a project with dynamic dependencies, use `--zenv` to record the package in `zenv.json`.
+
 Adding a package can upgrade or downgrade packages that are already installed. To see that first, add `--dry-run`. zenv then lists the packages it would install, upgrade, downgrade or uninstall, and says where it would record the package, but installs and records nothing.
 
 ```sh
