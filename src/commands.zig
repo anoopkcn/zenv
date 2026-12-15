@@ -631,11 +631,6 @@ pub fn handleSetup(ctx: Ctx, registry: *Registry, args: []const []const u8) !voi
     // 1. Collect the dependencies. They live in `allocator` (main's arena);
     // config strings are borrowed.
     const collected = try sources.collect(ctx, env_config, setup_cwd, groups, flags.editable);
-    output.print(io, "Combined dependency list ({d} items):", .{collected.deps.len});
-    for (collected.deps) |dep| {
-        output.print(io, "  - {s}", .{dep});
-    }
-
     // 2. Build the environment: modules, venv, dependencies, hooks.
     try envbuild.run(ctx, .{
         .env_config = env_config,

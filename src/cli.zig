@@ -165,7 +165,7 @@ pub fn groups(allocator: std.mem.Allocator, args: []const []const u8) ![]const [
     while (it.next()) |g| {
         const name = g.name orelse continue;
         for (list.items) |seen| {
-            if (std.mem.eql(u8, seen, name)) break;
+            if (@import("deps.zig").sameName(seen, name)) break;
         } else try list.append(allocator, name);
     }
     return list.toOwnedSlice(allocator);

@@ -24,7 +24,7 @@ const runtime = @import("runtime.zig");
 const deps = @import("deps.zig");
 const jsonc = @import("jsonc.zig");
 
-const max_file_size = 10 * 1024 * 1024;
+pub const max_file_size = 10 * 1024 * 1024;
 
 /// What a `removeFrom...` function does with the entries it finds: `check`
 /// only reports them and leaves the file alone.

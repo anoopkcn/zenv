@@ -27,18 +27,39 @@ fn markerOf(spec: []const u8) []const u8 {
     return std.mem.trim(u8, spec[i + 1 ..], " \t\r");
 }
 
-/// Whether two markers are the same text, ignoring whitespace.
-fn sameMarker(x: []const u8, y: []const u8) bool {
-    var i: usize = 0;
-    var j: usize = 0;
+pub fn samePackageAndMarker(a: []const u8, b: []const u8) bool {
+    if (!samePackage(a, b)) return false;
+    var left = Marker{ .rest = markerOf(a) };
+    var right = Marker{ .rest = markerOf(b) };
     while (true) {
-        while (i < x.len and std.ascii.isWhitespace(x[i])) i += 1;
-        while (j < y.len and std.ascii.isWhitespace(y[j])) j += 1;
-        if (i == x.len or j == y.len) return i == x.len and j == y.len;
-        if (x[i] != y[j]) return false;
-        i += 1;
-        j += 1;
+        const c = left.next();
+        if (c != right.next()) return false;
+        if (c == null) return true;
     }
+}
+
+const Marker = struct {
+    rest: []const u8,
+    quote: ?u8 = null,
+
+    fn next(self: *Marker) ?u8 {
+        if (self.quote == null) self.rest = std.mem.trimStart(u8, self.rest, " \t");
+        if (self.rest.len == 0) return null;
+        if (std.mem.startsWith(u8, self.rest, "\\\"")) self.rest = self.rest[1..];
+        const c = self.rest[0];
+        self.rest = self.rest[1..];
+        if (c == '\'' or c == '"') {
+            if (self.quote == null) self.quote = c else if (self.quote == c) self.quote = null else return c;
+            return '"';
+        }
+        return c;
+    }
+};
+
+test "replacement compares marker values without changing quoted spaces" {
+    try testing.expect(samePackageAndMarker("thing==1; python_version < '3.10'", "Thing==2; python_version<\\\"3.10\\\""));
+    try testing.expect(!samePackageAndMarker("thing; platform_system == 'A B'", "thing; platform_system=='AB'"));
+    try testing.expect(!samePackageAndMarker("thing; python_version=='3.10'", "thing"));
 }
 
 /// True when two requirement specs name the same package, ignoring
@@ -86,6 +107,40 @@ pub fn canonicalName(a: Allocator, name: []const u8) ![]const u8 {
     return out.toOwnedSlice(a);
 }
 
+pub const Pyproject = toml.Parsed(toml.Table);
+
+pub fn parseProject(a: Allocator, content: []const u8) !Pyproject {
+    var parser = toml.Parser(toml.Table).init(a);
+    defer parser.deinit();
+    var input = content;
+    defer if (input.ptr != content.ptr) a.free(input);
+    while (true) {
+        return parser.parseString(input) catch |err| {
+            if (err != error.UnexpectedToken) return err;
+            const pos = (parser.error_info orelse return err).parse;
+            var lines = std.mem.splitScalar(u8, input, '\n');
+            var n: usize = 1;
+            while (n < pos.line) : (n += 1) _ = lines.next() orelse return err;
+            const offset = lines.index orelse return err;
+            const line = lines.next() orelse return err;
+            const col = pos.pos - 1;
+            if (col >= line.len or line[col] != '}' or !std.mem.endsWith(u8, std.mem.trimEnd(u8, line[0..col], " \t"), "{")) return err;
+            const at = offset + col;
+            const next = try std.mem.concat(a, u8, &.{ input[0..at], "\"\"=0", input[at..] });
+            if (input.ptr != content.ptr) a.free(input);
+            input = next;
+            continue;
+        };
+    }
+}
+
+pub fn loadProject(a: Allocator, io: Io, content: []const u8, file: []const u8) !Pyproject {
+    return parseProject(a, content) catch |err| {
+        output.printError(io, "Failed to parse {s} ({t}).", .{ file, err });
+        return error.InvalidPyproject;
+    };
+}
+
 /// Parse a pyproject.toml file and extract PEP 621 dependencies.
 ///
 /// Reads `[project].dependencies` (an array of PEP 508 requirement strings) using a
@@ -104,23 +159,12 @@ pub fn parsePyprojectToml(
     file: []const u8,
     deps_list: *std.ArrayList([]const u8),
 ) !usize {
-    output.print(io, "Parsing pyproject.toml for dependencies...", .{});
-
-    var parser = toml.Parser(toml.Table).init(allocator);
-    defer parser.deinit();
-
-    var parsed = parser.parseString(content) catch |err| {
-        output.printError(
-            io,
-            "Failed to parse {s}: {t}. Setup stops rather than build the environment without its dependencies.",
-            .{ file, err },
-        );
-        return error.InvalidPyproject;
-    };
-    // The parse arena owns every parsed string; dupe what we keep before it is freed.
+    const parsed = try loadProject(allocator, io, content, file);
     defer parsed.deinit();
+    return projectDeps(allocator, io, parsed, deps_list);
+}
 
-    // Navigate to [project].dependencies, bailing out (non-fatally) if absent or mistyped.
+pub fn projectDeps(allocator: Allocator, io: Io, parsed: Pyproject, deps_list: *std.ArrayList([]const u8)) !usize {
     const project_tbl = switch (parsed.value.get("project") orelse {
         output.print(io, "No [project] table found in pyproject.toml", .{});
         return 0;
@@ -144,7 +188,6 @@ pub fn parsePyprojectToml(
             else => continue,
         };
         const dep = try allocator.dupe(u8, spec);
-        output.print(io, "  - TOML dependency: {s}", .{dep});
         try deps_list.append(allocator, dep);
         count += 1;
     }
@@ -171,14 +214,12 @@ pub fn parseDependencyGroups(
     names: []const []const u8,
     deps_list: *std.ArrayList([]const u8),
 ) !usize {
-    var parser = toml.Parser(toml.Table).init(allocator);
-    defer parser.deinit();
-    var parsed = parser.parseString(content) catch |err| {
-        output.printError(io, "Failed to parse {s}: {t}", .{ file, err });
-        return error.InvalidDependencyGroup;
-    };
+    const parsed = loadProject(allocator, io, content, file) catch return error.InvalidDependencyGroup;
     defer parsed.deinit();
+    return projectGroups(allocator, io, parsed, file, names, deps_list);
+}
 
+pub fn projectGroups(allocator: Allocator, io: Io, parsed: Pyproject, file: []const u8, names: []const []const u8, deps_list: *std.ArrayList([]const u8)) !usize {
     const table: ?*const toml.Table = if (parsed.value.get("dependency-groups")) |v| switch (v) {
         .table => |t| t,
         else => null,
@@ -240,7 +281,6 @@ fn appendGroup(
     var count: usize = 0;
     for (items) |item| switch (item) {
         .string => |spec| {
-            output.print(io, "  - Group dependency ({s}): {s}", .{ key, spec });
             try deps_list.append(allocator, try allocator.dupe(u8, spec));
             count += 1;
         },
@@ -286,10 +326,12 @@ fn lessThan(_: void, a: []const u8, b: []const u8) bool {
 /// "description", "requires-python"), trimmed and duped into `allocator`;
 /// null when absent, empty, not a string or the document does not parse.
 pub fn pyprojectField(allocator: Allocator, content: []const u8, key: []const u8) !?[]u8 {
-    var parser = toml.Parser(toml.Table).init(allocator);
-    defer parser.deinit();
-    var parsed = parser.parseString(content) catch return null;
+    const parsed = parseProject(allocator, content) catch return null;
     defer parsed.deinit();
+    return field(allocator, parsed, key);
+}
+
+pub fn field(allocator: Allocator, parsed: Pyproject, key: []const u8) !?[]u8 {
     const project = parsed.value.get("project") orelse return null;
     if (project != .table) return null;
     const value = project.table.get(key) orelse return null;
@@ -334,10 +376,6 @@ pub fn parseRequirementsTxt(
             try anchorOption(allocator, entry, base_dir)
         else
             try allocator.dupe(u8, entry);
-        output.print(io, "  - Requirements file {s}: {s}", .{
-            if (entry[0] == '-') "option" else "dependency",
-            dep,
-        });
         try deps_list.append(allocator, dep);
         count += 1;
     }
@@ -349,6 +387,21 @@ pub fn parseRequirementsTxt(
 /// path of `-r`/`--requirement`, `-c`/`--constraint`, `-e`/`--editable` and
 /// `-f`/`--find-links` made absolute. URLs and absolute paths stay.
 fn anchorOption(allocator: Allocator, line: []const u8, base_dir: []const u8) ![]const u8 {
+    if (pathOption(line)) |opt| {
+        const value = opt.value;
+        if (value.len == 0 or std.fs.path.isAbsolute(value) or
+            std.mem.find(u8, value, "://") != null or std.mem.startsWith(u8, value, "git+"))
+            return allocator.dupe(u8, line);
+        const abs = try std.fs.path.join(allocator, &.{ base_dir, value });
+        defer allocator.free(abs);
+        return std.mem.concat(allocator, u8, &.{ opt.name, if (opt.sep.len == 0) " " else opt.sep, abs });
+    }
+    return allocator.dupe(u8, line);
+}
+
+const PathOption = struct { name: []const u8, sep: []const u8, value: []const u8, include: bool };
+
+fn pathOption(line: []const u8) ?PathOption {
     const options = [_][2][]const u8{
         .{ "-r", "--requirement" },
         .{ "-c", "--constraint" },
@@ -358,36 +411,36 @@ fn anchorOption(allocator: Allocator, line: []const u8, base_dir: []const u8) ![
     for (options) |names| for (names) |name| {
         if (!std.mem.startsWith(u8, line, name)) continue;
         const rest = line[name.len..];
-        // `-r x`, `-rx`, `--requirement x`, `--requirement=x`
         const sep: []const u8 = if (rest.len > 0 and (rest[0] == ' ' or rest[0] == '\t' or rest[0] == '='))
             rest[0..1]
         else if (name.len == 2) "" else continue;
-        const value = std.mem.trim(u8, rest[sep.len..], " \t");
-        if (value.len == 0 or std.fs.path.isAbsolute(value) or
-            std.mem.find(u8, value, "://") != null or std.mem.startsWith(u8, value, "git+"))
-            return allocator.dupe(u8, line);
-        const abs = try std.fs.path.join(allocator, &.{ base_dir, value });
-        return std.mem.concat(allocator, u8, &.{ name, if (sep.len == 0) " " else sep, abs });
+        return .{ .name = name, .sep = sep, .value = std.mem.trim(u8, rest[sep.len..], " \t\r"), .include = names[0][1] == 'r' or names[0][1] == 'c' };
     };
-    return allocator.dupe(u8, line);
+    return null;
 }
 
-/// Drops empty entries, entries without a project name, and later duplicates
-/// of a package: the same name (by `samePackage`) with the same environment
-/// marker, so `numpy<2; python_version<'3.9'` and `numpy>=2; python_version>='3.9'`
-/// both stay. Option lines (`-r`, `--index-url`, ...) and bare URLs or paths
-/// are kept unless repeated exactly. The returned list borrows from `raw_deps`.
+pub fn includePath(raw: []const u8) ?[]const u8 {
+    const line = std.mem.trimStart(u8, raw, " \t");
+    const opt = pathOption(line) orelse return null;
+    if (!opt.include) return null;
+    const value = std.mem.trim(u8, opt.value[0 .. std.mem.find(u8, opt.value, " #") orelse opt.value.len], " \t'\"");
+    if (value.len == 0 or std.mem.find(u8, value, "://") != null) return null;
+    return value;
+}
+
 pub fn validateDependencies(
     allocator: Allocator,
     io: Io,
     raw_deps: []const []const u8,
     env_name: []const u8,
 ) !std.ArrayList([]const u8) {
-    output.print(io, "Validating dependencies for '{s}':", .{env_name});
+    output.print(io, "Validating {d} dependencies for '{s}'.", .{ raw_deps.len, env_name });
     var valid_deps: std.ArrayList([]const u8) = .empty;
     errdefer valid_deps.deinit(allocator);
 
-    next: for (raw_deps) |raw| {
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(allocator);
+    for (raw_deps) |raw| {
         const dep = std.mem.trim(u8, raw, " \t\r");
         if (dep.len == 0) {
             output.printWarning(io, "Skipping empty dependency", .{});
@@ -399,7 +452,7 @@ pub fn validateDependencies(
         // is left for pip/uv, which validate it properly at install time.
         const name = packageBaseName(dep);
         const unnamed = dep[0] == '-' or std.mem.find(u8, dep, "://") != null or
-            dep[0] == '.' or dep[0] == '/';
+            dep[0] == '.' or std.mem.findScalar(u8, dep, '/') != null;
         if (name.len == 0 and !unnamed) {
             output.printWarning(
                 io,
@@ -409,21 +462,7 @@ pub fn validateDependencies(
             continue;
         }
 
-        for (valid_deps.items) |seen| {
-            const duplicate = if (name.len == 0)
-                std.mem.eql(u8, seen, dep)
-            else
-                samePackage(seen, dep) and sameMarker(markerOf(seen), markerOf(dep));
-            if (!duplicate) continue;
-            output.printWarning(
-                io,
-                "Skipping duplicate package '{s}' (already included in dependencies)",
-                .{dep},
-            );
-            continue :next;
-        }
-
-        output.print(io, "Including dependency: '{s}'", .{dep});
+        if ((try seen.getOrPut(allocator, dep)).found_existing) continue;
         try valid_deps.append(allocator, dep);
     }
 
@@ -510,23 +549,26 @@ test "validateDependencies keeps any PEP 508 line that starts with a name" {
         "torch==2.1+cu121",
         "requests ; python_version<'3.12'",
         "pkg @ https://example.com/pkg-1.0-py3-none-any.whl",
-        "FLASK>=1", // duplicate of flask (case-insensitive)
+        "FLASK>=1",
         "-e .", // an option line: kept for pip/uv
         "",
         "flask_login",
-        "Flask.Login>=0.6", // duplicate of flask_login (PEP 503)
+        "Flask.Login>=0.6",
+        "flask[extra]",
+        "flask[extra]",
+        "dir/local.whl",
         "=bad", // no name
     };
     var valid = try validateDependencies(a, testing.io, &raw, "test");
     defer valid.deinit(a);
-    try std.testing.expectEqual(@as(usize, 7), valid.items.len);
+    try std.testing.expectEqual(@as(usize, 11), valid.items.len);
     try std.testing.expectEqualStrings("flask!=2.0", valid.items[0]);
     try std.testing.expectEqualStrings(
         "pkg @ https://example.com/pkg-1.0-py3-none-any.whl",
         valid.items[4],
     );
-    try std.testing.expectEqualStrings("-e .", valid.items[5]);
-    try std.testing.expectEqualStrings("flask_login", valid.items[6]);
+    try std.testing.expectEqualStrings("-e .", valid.items[6]);
+    try std.testing.expectEqualStrings("flask_login", valid.items[7]);
 }
 
 test "validateDependencies keeps marker-split pins and distinct URLs" {
@@ -542,9 +584,9 @@ test "validateDependencies keeps marker-split pins and distinct URLs" {
     };
     var valid = try validateDependencies(a, testing.io, &raw, "test");
     defer valid.deinit(a);
-    try testing.expectEqual(@as(usize, 5), valid.items.len);
+    try testing.expectEqual(@as(usize, 6), valid.items.len);
     try testing.expectEqualStrings("numpy>=2; python_version >= '3.9'", valid.items[1]);
-    try testing.expectEqualStrings("git+ssh://git@github.com/org/repo2.git", valid.items[3]);
+    try testing.expectEqualStrings("git+ssh://git@github.com/org/repo2.git", valid.items[4]);
 }
 
 test "parseRequirementsTxt joins continuations and anchors option paths" {
@@ -694,6 +736,14 @@ test "parsePyprojectToml: extracts [project].dependencies from a realistic full 
         try testing.expect(std.mem.find(u8, d, "pytest") == null);
         try testing.expect(std.mem.find(u8, d, "ruff") == null);
     }
+}
+
+test "empty inline tables do not hide dependencies or change strings" {
+    const parsed = try parseProject(testing.allocator, "[tool]\nopts={ }\n[project]\nname=\"{}\"\ndependencies=[\"x\"]\n");
+    defer parsed.deinit();
+    const name = (try field(testing.allocator, parsed, "name")).?;
+    defer testing.allocator.free(name);
+    try testing.expectEqualStrings("{}", name);
 }
 
 test "pyprojectField reads [project] strings only" {

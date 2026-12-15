@@ -90,9 +90,6 @@ pub fn collect(
             "Adding {d} dependencies from configuration:",
             .{env.dependencies.items.len},
         );
-        for (env.dependencies.items) |dep| {
-            output.print(io, "  - Config dependency: {s}", .{dep});
-        }
         try all.appendSlice(allocator, env.dependencies.items);
     } else {
         output.print(io, "No dependencies specified in configuration.", .{});
@@ -106,16 +103,15 @@ pub fn collect(
             "Adding {d} development dependencies from configuration:",
             .{env.dev_dependencies.items.len},
         );
-        for (env.dev_dependencies.items) |dep| {
-            output.print(io, "  - Dev dependency: {s}", .{dep});
-        }
         try all.appendSlice(allocator, env.dev_dependencies.items);
     }
 
     var requires_python: ?RequiresPython = null;
+    var parsed: ?deps.Pyproject = null;
+    defer if (parsed) |p| p.deinit();
 
     if (env.dependency_file) |req_file| {
-        const req_content = readProjectFile(ctx, project_dir, req_file, 1 * 1024 * 1024) catch |err| {
+        const req_content = readProjectFile(ctx, project_dir, req_file) catch |err| {
             if (err == error.FileNotFound) {
                 output.printError(
                     io,
@@ -142,8 +138,9 @@ pub fn collect(
                 if (is_toml) "Detected TOML file format, parsing as pyproject.toml" else "Parsing as requirements.txt format",
             },
         );
-        const count = if (is_toml)
-            try deps.parsePyprojectToml(allocator, io, req_content, req_file, &all)
+        if (is_toml) parsed = try deps.loadProject(allocator, io, req_content, req_file);
+        const count = if (parsed) |p|
+            try deps.projectDeps(allocator, io, p, &all)
         else
             try deps.parseRequirementsTxt(
                 allocator,
@@ -152,9 +149,9 @@ pub fn collect(
                 Io.Dir.path.dirname(try paths.resolvePath(allocator, project_dir, req_file)) orelse project_dir,
                 &all,
             );
-        if (is_toml) if (try deps.pyprojectField(
+        if (parsed) |p| if (try deps.field(
             allocator,
-            req_content,
+            p,
             "requires-python",
         )) |spec| {
             requires_python = .{ .spec = spec, .file = req_file };
@@ -172,16 +169,19 @@ pub fn collect(
     // Dependency groups named with --group (PEP 735).
     if (groups.len > 0) {
         const file = groupsFile(env.dependency_file);
-        const content = readProjectFile(ctx, project_dir, file, 10 * 1024 * 1024) catch |err| {
-            if (err != error.FileNotFound) return err;
-            output.printError(
-                io,
-                "--group reads [dependency-groups] from '{s}', which does not exist.",
-                .{file},
-            );
-            return error.DependencyGroupNotFound;
-        };
-        const count = try deps.parseDependencyGroups(allocator, io, content, file, groups, &all);
+        if (parsed == null) {
+            const content = readProjectFile(ctx, project_dir, file) catch |err| {
+                if (err != error.FileNotFound) return err;
+                output.printError(
+                    io,
+                    "--group reads [dependency-groups] from '{s}', which does not exist.",
+                    .{file},
+                );
+                return error.DependencyGroupNotFound;
+            };
+            parsed = try deps.loadProject(allocator, io, content, file);
+        }
+        const count = try deps.projectGroups(allocator, io, parsed.?, file, groups, &all);
         output.print(
             io,
             "Added {d} dependencies from dependency groups in '{s}'",
@@ -190,7 +190,9 @@ pub fn collect(
     }
 
     if (editable) {
-        if (readProjectFile(ctx, project_dir, project_pyproject, 10 * 1024 * 1024)) |content| {
+        if (parsed != null and std.mem.eql(u8, groupsFile(env.dependency_file), project_pyproject)) {
+            if (try deps.field(allocator, parsed.?, "requires-python")) |spec| requires_python = .{ .spec = spec, .file = project_pyproject };
+        } else if (readProjectFile(ctx, project_dir, project_pyproject)) |content| {
             if (try deps.pyprojectField(
                 allocator,
                 content,
@@ -203,9 +205,9 @@ pub fn collect(
 }
 
 /// The content of `rel`, a path relative to `project_dir` (or absolute).
-fn readProjectFile(ctx: Ctx, project_dir: []const u8, rel: []const u8, limit: usize) ![]u8 {
+fn readProjectFile(ctx: Ctx, project_dir: []const u8, rel: []const u8) ![]const u8 {
     const path = try paths.resolvePath(ctx.arena, project_dir, rel);
-    return Io.Dir.cwd().readFileAlloc(ctx.io, path, ctx.arena, .limited(limit));
+    return Io.Dir.cwd().readFileAlloc(ctx.io, path, ctx.arena, .limited(manifest.max_file_size));
 }
 
 /// Where `zenv add` records a package, and `zenv remove` removes it from.
