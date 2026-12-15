@@ -2074,19 +2074,6 @@ pub fn recordAdded(a: Allocator, io: Io, venv_dir: []const u8, package: []const 
     try writeRecord(a, io, venv_dir, try withPackage(a, io, venv_dir, package));
 }
 
-/// Drops `package` from `<venv_dir>/requirements.txt`, so the next
-/// `zenv add` no longer resolves with it.
-pub fn recordRemoved(a: Allocator, io: Io, venv_dir: []const u8, package: []const u8) !void {
-    const before = try readRecord(a, io, venv_dir);
-    var lines: std.ArrayList([]const u8) = .empty;
-    for (before) |line| {
-        if (!deps.samePackage(line, package)) try lines.append(a, line);
-    }
-    if (lines.items.len == before.len) return;
-    const path = try Io.Dir.path.join(a, &.{ venv_dir, "requirements.txt" });
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = try linesOf(a, lines.items) });
-}
-
 /// `lines`, each ended by a newline.
 fn linesOf(a: Allocator, lines: []const []const u8) ![]const u8 {
     var text: Io.Writer.Allocating = .init(a);

@@ -173,7 +173,7 @@ zenv remove myenv requests
 zenv remove myenv pytest --dev
 ```
 
-Give `zenv remove` the same options you gave `zenv add`, such as `--dev`, so that it looks in the same place. When the package is written down somewhere else, zenv removes nothing and tells you which option to use. A package stays installed when another package in the environment still requires it. Packages that were installed only because the removed package required them also stay, until the environment is next rebuilt. `zenv remove --dry-run` says what would be removed and changes nothing.
+Give `zenv remove` the same options you gave `zenv add`, such as `--dev`, so that it looks in the same place. When the package is written down somewhere else, zenv removes nothing and tells you which option to use. A package stays installed when another package in the environment still requires it. zenv checks the active dependency groups and requested extras before uninstalling. If that check fails, the manifest stays unchanged. Removing a package leaves its own dependencies installed. `zenv remove --dry-run` says what would be removed and changes nothing.
 
 ### Environments that stay up to date
 

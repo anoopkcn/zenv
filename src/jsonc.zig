@@ -142,9 +142,11 @@ pub fn removeItem(a: Allocator, content: []const u8, s: []const u8, arr: Span, i
     // The last element: the comma before it goes too (JSON allows no trailing
     // one), but a comment after that comma belongs to the element before.
     const comma = std.mem.findScalarPos(u8, s, is[index - 1].end, ',').?;
+    const between = content[comma + 1 .. item.start];
+    const comment = std.mem.trimEnd(u8, between, " \t\r\n");
     return .{
         .span = .{ .start = comma, .end = item.end },
-        .text = std.mem.trimEnd(u8, content[comma + 1 .. item.start], " \t\r\n"),
+        .text = if (std.mem.find(u8, comment, "//") != null) std.mem.trimEnd(u8, between, " \t") else comment,
     };
 }
 
@@ -277,6 +279,21 @@ test "members and items find spans in file order" {
     try testing.expectEqualStrings("\"x\\\"]\"", s[is[1].start..is[1].end]);
     try testing.expectEqualStrings("{\"b\": []}", s[is[2].start..is[2].end]);
     try testing.expectEqual(0, (try members(a, s, ms[1].value)).len);
+}
+
+test "last removal keeps the newline after a line comment" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "]", "\n]" }) |close| {
+        const input = try std.mem.concat(a, u8, &.{ "[\"a\", // first\n  \"b\"", close });
+        const s = try strip(a, input);
+        const edited = try apply(a, input, try removeItem(a, input, s, root(s), 1));
+        try testing.expect(std.mem.find(u8, edited, "// first\n") != null);
+        const array = try std.json.parseFromSliceLeaky([]const []const u8, a, try strip(a, edited), .{});
+        try testing.expectEqual(1, array.len);
+        try testing.expectEqualStrings("a", array[0]);
+    }
 }
 
 test "append keeps the layout and the comments" {

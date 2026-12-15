@@ -70,6 +70,24 @@ pub fn collect(
     groups: []const []const u8,
     editable: bool,
 ) !Collected {
+    return collectWithEdit(ctx, env, project_dir, groups, editable, null);
+}
+
+pub fn dependenciesAfterEdit(ctx: Ctx, env: *const config.Env, project: []const u8, groups: []const []const u8, edit: manifest.Edit, config_path: []const u8, name: []const u8) ![]const []const u8 {
+    var selected = env;
+    if (std.mem.eql(u8, edit.path, config_path)) {
+        const result = try @import("validation.zig").loadConfig(ctx.arena, edit.updated, ctx.getEnv("HOME"));
+        if (result != .config) return error.InvalidFormat;
+        selected = result.config.getEnvironment(name) orelse return error.EnvironmentNotConfigured;
+    }
+    const was_quiet = output.quiet;
+    output.quiet = true;
+    defer output.quiet = was_quiet;
+    const remaining = try collectWithEdit(ctx, selected, project, groups, false, edit);
+    return (try deps.validateDependencies(ctx.arena, ctx.io, remaining.deps, name)).items;
+}
+
+fn collectWithEdit(ctx: Ctx, env: *const config.Env, project_dir: []const u8, groups: []const []const u8, editable: bool, edit: ?manifest.Edit) !Collected {
     const io = ctx.io;
     const allocator = ctx.arena;
     var all: std.ArrayList([]const u8) = .empty;
@@ -101,7 +119,7 @@ pub fn collect(
     defer if (parsed) |p| p.deinit();
 
     if (env.dependency_file) |req_file| {
-        const req_content = readProjectFile(ctx, project_dir, req_file) catch |err| {
+        const req_content = readProjectFile(ctx, project_dir, req_file, edit) catch |err| {
             if (err == error.FileNotFound) {
                 output.printError(
                     io,
@@ -160,7 +178,7 @@ pub fn collect(
     if (groups.len > 0) {
         const file = groupsFile(env.dependency_file);
         if (parsed == null) {
-            const content = readProjectFile(ctx, project_dir, file) catch |err| {
+            const content = readProjectFile(ctx, project_dir, file, edit) catch |err| {
                 if (err != error.FileNotFound) return err;
                 output.printError(
                     io,
@@ -182,7 +200,7 @@ pub fn collect(
     if (editable) {
         if (parsed != null and std.mem.eql(u8, groupsFile(env.dependency_file), project_pyproject)) {
             if (try deps.field(allocator, parsed.?, "requires-python")) |spec| requires_python = .{ .spec = spec, .file = project_pyproject };
-        } else if (readProjectFile(ctx, project_dir, project_pyproject)) |content| {
+        } else if (readProjectFile(ctx, project_dir, project_pyproject, edit)) |content| {
             if (try deps.pyprojectField(
                 allocator,
                 content,
@@ -195,8 +213,9 @@ pub fn collect(
 }
 
 /// The content of `rel`, a path relative to `project_dir` (or absolute).
-fn readProjectFile(ctx: Ctx, project_dir: []const u8, rel: []const u8) ![]const u8 {
+fn readProjectFile(ctx: Ctx, project_dir: []const u8, rel: []const u8, edit: ?manifest.Edit) ![]const u8 {
     const path = try paths.resolvePath(ctx.arena, project_dir, rel);
+    if (edit) |e| if (std.mem.eql(u8, e.path, path)) return e.updated;
     return Io.Dir.cwd().readFileAlloc(ctx.io, path, ctx.arena, .limited(manifest.max_file_size));
 }
 

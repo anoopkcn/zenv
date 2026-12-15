@@ -49,7 +49,19 @@ pub const Edit = struct {
 
 /// What a `removeFrom...` function does with the entries it finds: `check`
 /// only reports them and leaves the file alone.
-pub const Removal = enum { check, remove };
+pub const Removal = union(enum) {
+    check,
+    remove,
+    preview: *Edit,
+
+    fn finish(mode: Removal, a: Allocator, io: Io, path: []const u8, original: []const u8, updated: []const u8) !void {
+        switch (mode) {
+            .check => {},
+            .remove => try runtime.writeManifest(io, path, updated),
+            .preview => |edit| edit.* = .{ .path = path, .original = try a.dupe(u8, original), .updated = try a.dupe(u8, updated) },
+        }
+    }
+};
 
 // =======================================================================
 // requirements.txt
@@ -152,7 +164,7 @@ pub fn removeFromRequirementsTxt(
         try out.append(allocator, '\n');
     }
 
-    if (removed and mode == .remove) try runtime.writeFileAtomic(io, path, out.items, .{});
+    if (removed) try mode.finish(allocator, io, path, content, out.items);
     return removed;
 }
 
@@ -257,6 +269,7 @@ pub fn removeFromZenvJson(
 
     const key: []const u8 = if (dev) "dev_dependencies" else "dependencies";
     var file = try ZenvJson.read(a, io, path);
+    const original = file.content;
     var removed = false;
     // One entry per pass: each edit moves the spans of what follows it.
     while (true) {
@@ -277,7 +290,7 @@ pub fn removeFromZenvJson(
         const edit = try jsonc.removeItem(a, file.content, file.text, span, j);
         file = try ZenvJson.parse(a, try jsonc.apply(a, file.content, edit));
     }
-    if (removed) try runtime.writeFileAtomic(io, path, file.content, .{});
+    if (removed) try mode.finish(allocator, io, path, original, file.content);
     return removed;
 }
 
@@ -418,7 +431,8 @@ pub fn removeFromPyproject(
         group orelse "dependencies",
         package,
     )) orelse return false;
-    if (mode == .remove) try runtime.writeFileAtomic(io, path, new_content, .{});
+    try checkPyproject(arena.allocator(), io, path, new_content, group);
+    try mode.finish(allocator, io, path, content, new_content);
     return true;
 }
 

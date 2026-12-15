@@ -241,6 +241,14 @@ grep -Fq '{include-group = "test-utils"}, "test-utils"' pyproject.toml
 "$zenv" add pkg extra --group test_utils >log
 grep -Fq '{include-group = "base"},' pyproject.toml
 test "$(grep -c '^test[-_]utils' pyproject.toml)" -eq 1
+"$zenv" remove pkg widget >log
+grep -q 'stays installed' log
+test "$(grep -c '^widget' .zenv/pkg/requirements.txt)" -eq 1
+cp pyproject.toml original
+echo 'raise RuntimeError("probe failed")' >re.py
+reject remove pkg extra --group test-utils
+cmp original pyproject.toml
+mv re.py unused
 reject setup pkg --uv --editable
 printf '%s\n' '[project]' 'dynamic = ["dependencies"]' >pyproject.toml
 cp pyproject.toml original

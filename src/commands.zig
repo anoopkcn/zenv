@@ -1872,12 +1872,6 @@ fn addByRebuild(ctx: Ctx, entry: *const Registry.Entry, edit: manifest.Edit, rec
     output.print(io, "Added '{s}' to environment '{s}'.", .{ package, entry.env_name });
 }
 
-/// `zenv remove <name|id|.> <package> [--dev | --group <name>] [--zenv] [--uv|--pip] [--dry-run]`
-/// Undoes `zenv add`: takes `<package>` out of the manifest the same flags
-/// make `add` record it in, then uninstalls it from the venv, unless another
-/// manifest of the env or an installed package still needs it. The manifest
-/// comes FIRST: a failed uninstall leaves a package too many, never one
-/// that is recorded but missing. `--dry-run` only says what it would do.
 pub fn handleRemove(
     ctx: Ctx,
     registry: *const Registry,
@@ -1911,6 +1905,8 @@ pub fn handleRemove(
     const project_dir = entry.project_dir;
 
     const zenv_json_path = try Io.Dir.path.join(allocator, &.{ project_dir, "zenv.json" });
+    const config_lock = try runtime.lockPath(ctx, zenv_json_path);
+    defer config_lock.close(io);
     const file = try validation.load(allocator, io, zenv_json_path, ctx.getEnv("HOME"), .loud);
     const env_config = file.project.getEnvironment(env_name) orelse {
         output.printError(
@@ -1930,11 +1926,16 @@ pub fn handleRemove(
         flags.zenv_only,
     );
 
+    const manifest_lock = try lockRecord(ctx, zenv_json_path, target);
+    defer if (manifest_lock) |lock| lock.close(io);
+    const env_lock = try runtime.lockPath(ctx, entry.venv_path);
+    defer env_lock.close(io);
+    try ownership.check(ctx, entry.venv_path, project_dir, env_name, false);
     // Removing the package changes a tracked manifest, and the uninstall below
     // makes the env match it again: an env up to date now stays so.
     const change = try autosetup.Change.begin(ctx, entry);
 
-    // 1. Take it out of the manifest.
+    var edit: manifest.Edit = undefined;
     const dry_run = flags.dry_run;
     const removed = sources.unrecord(
         allocator,
@@ -1943,23 +1944,23 @@ pub fn handleRemove(
         env_name,
         target,
         package,
-        if (dry_run) .check else .remove,
+        .{ .preview = &edit },
     ) catch |err| {
         output.printError(io, "Removing '{s}' from its manifest failed: {t}.", .{ package, err });
         return error.RecordFailed;
     };
     const replayed = try autosetup.replayedGroups(allocator, io, entry.venv_path);
-    const elsewhere = try sources.recordedIn(
-        allocator,
-        io,
-        project_dir,
-        zenv_json_path,
-        env_name,
-        dep_file,
-        replayed,
-        package,
-    );
     const place = removed orelse {
+        const elsewhere = try sources.recordedIn(
+            allocator,
+            io,
+            project_dir,
+            zenv_json_path,
+            env_name,
+            dep_file,
+            replayed,
+            package,
+        );
         output.printError(
             io,
             "'{s}' is not recorded in {s}; nothing was removed.",
@@ -1974,65 +1975,84 @@ pub fn handleRemove(
     };
     const verb = if (dry_run) "Would remove" else "Removed";
     const where = try place.describe(allocator);
+    const remaining = try sources.dependenciesAfterEdit(ctx, env_config, project_dir, replayed, edit, zenv_json_path, env_name);
+    const retained = for (remaining) |line| {
+        if (deps.samePackage(line, package)) break true;
+    } else false;
+    const uninstall = !retained and env_config.python and try canUninstall(ctx, entry.venv_path, package);
+    if (retained) output.print(io, "'{s}' stays installed because another active dependency still requires it.", .{package});
+    if (!dry_run) {
+        try edit.apply(ctx);
+        if (uninstall) uninstallPackage(ctx, entry.venv_path, package, flags) catch |err| {
+            edit.restore(ctx) catch output.printError(io, "Could not restore {s}. Check its contents before retrying.", .{edit.path});
+            return err;
+        };
+        if (env_config.python and runtime.exists(io, entry.venv_path)) try envbuild.writeRecord(allocator, io, entry.venv_path, remaining);
+        change.finish(ctx, project_dir, env_name, entry.venv_path);
+    }
+    if (uninstall) output.print(io, "{s} '{s}' from environment '{s}'.", .{ verb, package, env_name });
     output.print(io, "{s} '{s}' from {s}.", .{ verb, package, where });
-
-    // 2. Uninstall it, unless the env still needs it. A dry run left it in `where`.
-    var still: std.ArrayList(sources.Recorded) = .empty;
-    for (elsewhere) |e| if (!std.mem.eql(u8, e.where, where)) try still.append(allocator, e);
-    if (still.items.len > 0) {
-        for (still.items) |e| output.print(
-            io,
-            "'{s}' stays installed: it is still recorded in {s}.",
-            .{ package, e.where },
-        );
-    } else if (try launch.containerOf(ctx, entry.venv_path) != null or
-        try venvHasPython(allocator, io, entry.venv_path))
-    {
-        // (A container env's interpreter link resolves only in its image.)
-        // The venv's record of its requirements; the next add resolves with it.
-        if (!dry_run) envbuild.recordRemoved(allocator, io, entry.venv_path, package) catch {};
-        if (try uninstallPackage(ctx, entry.venv_path, package, flags)) output.print(
-            io,
-            "{s} '{s}' from environment '{s}'.",
-            .{ verb, package, env_name },
-        );
-    }
-    if (dry_run) {
-        output.print(io, "Dry run: nothing was uninstalled or changed in a manifest.", .{});
-        return;
-    }
-    change.finish(ctx, project_dir, env_name, entry.venv_path);
+    if (dry_run) output.print(io, "Dry run: nothing was uninstalled or changed in a manifest.", .{});
 }
 
-/// Run with the env's Python and a package name: says whether the venv itself
-/// holds the package and whether an installed package requires it, by exit
-/// status (`Probe`). A requirement that only an extra brings in does not
-/// count. Exits 0, for "uninstall", when it cannot tell.
 const uninstall_probe =
-    \\import re, sys, sysconfig
+    \\import os, re, sys, sysconfig
+    \\from importlib import metadata
     \\try:
-    \\    from importlib import metadata
+    \\    from pip._vendor.packaging.requirements import Requirement
     \\except ImportError:
-    \\    sys.exit(0)
+    \\    from packaging.requirements import Requirement
     \\
     \\def norm(name):
     \\    return re.sub(r"[-_.]+", "-", name or "").lower()
     \\
+    \\if sys.prefix == sys.base_prefix:
+    \\    sys.exit("Expected a virtual environment")
     \\target = norm(sys.argv[1])
     \\paths = sysconfig.get_paths()
     \\own = metadata.distributions(path=[paths["purelib"], paths["platlib"]])
     \\if not any(norm(d.metadata["Name"]) == target for d in own):
     \\    sys.exit(11)
+    \\extras = {}
+    \\seen = set()
+    \\def read_requests(path, nested=False):
+    \\    key = os.path.realpath(path)
+    \\    if key in seen:
+    \\        return
+    \\    seen.add(key)
+    \\    with open(path, encoding="utf-8") as f:
+    \\        for line in f.read().replace("\\\n", " ").splitlines():
+    \\            line = re.split(r"\s+(?:#|--hash)", line.strip(), maxsplit=1)[0].strip()
+    \\            inc = re.match(r"^(?:-r|--requirement(?:=|\s+))\s*(.+)", line)
+    \\            if inc:
+    \\                read_requests(os.path.join(os.path.dirname(path), inc[1].strip("'\"")), True)
+    \\            elif re.match(r"^[A-Za-z0-9]", line) and (nested or "[" in line):
+    \\                req = Requirement(line)
+    \\                if req.marker and not req.marker.evaluate():
+    \\                    continue
+    \\                if nested and norm(req.name) == target:
+    \\                    print("Required by: " + path)
+    \\                    sys.exit(10)
+    \\                extras.setdefault(norm(req.name), set()).update(req.extras)
+    \\read_requests(os.path.join(sys.prefix, "requirements.txt"))
+    \\packages = [(d.metadata["Name"], [Requirement(r) for r in d.requires or ()]) for d in metadata.distributions()]
     \\needed_by = set()
-    \\for d in metadata.distributions():
-    \\    name = d.metadata["Name"]
-    \\    if not name or norm(name) == target:
-    \\        continue
-    \\    for req in d.requires or []:
-    \\        spec, _, marker = req.partition(";")
-    \\        m = re.match(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)", spec)
-    \\        if m and norm(m.group(1)) == target and "extra" not in marker:
-    \\            needed_by.add(name)
+    \\changed = True
+    \\while changed:
+    \\    changed = False
+    \\    for name, requirements in packages:
+    \\        if not name or norm(name) == target:
+    \\            continue
+    \\        active = extras.get(norm(name), set()) | {""}
+    \\        for req in requirements:
+    \\            if req.marker and not any(req.marker.evaluate({"extra": e}) for e in active):
+    \\                continue
+    \\            if norm(req.name) == target:
+    \\                needed_by.add(name)
+    \\            requested = extras.setdefault(norm(req.name), set())
+    \\            if not req.extras.issubset(requested):
+    \\                requested.update(req.extras)
+    \\                changed = True
     \\if needed_by:
     \\    print("Required by: " + ", ".join(sorted(needed_by)))
     \\    sys.exit(10)
@@ -2044,19 +2064,13 @@ const Probe = struct {
     const not_in_venv: u8 = 11;
 };
 
-/// Uninstalls `package` from the venv at `venv_path`, unless an installed
-/// package requires it or the venv does not hold it (a module or the
-/// container image provides it, or it was never installed). Packages that
-/// only it required stay installed, as with `pip uninstall`. `flags` are the
-/// command's, for the installer (see `addInstaller`). Returns whether it
-/// uninstalled the package, or with --dry-run whether it would; a non-zero
-/// uninstaller exit maps to error.ProcessError.
-fn uninstallPackage(ctx: Ctx, venv_path: []const u8, package: []const u8, flags: Flags) !bool {
+fn canUninstall(ctx: Ctx, venv_path: []const u8, package: []const u8) !bool {
     const io = ctx.io;
+    const python_path = try Io.Dir.path.join(ctx.arena, &.{ venv_path, "bin", "python" });
     const probe = launch.start(
         ctx,
         venv_path,
-        "python",
+        python_path,
         &.{ "-c", uninstall_probe, package },
         .wait,
     ) catch |err| {
@@ -2078,17 +2092,26 @@ fn uninstallPackage(ctx: Ctx, venv_path: []const u8, package: []const u8, flags:
         else => {},
     }
 
-    // The probe found it in the venv and unneeded: what `remove` would uninstall.
-    if (flags.dry_run) return true;
+    if (!probe.success()) {
+        output.printError(io, "Could not verify whether '{s}' is required. Nothing was removed.", .{package});
+        return error.ProcessError;
+    }
+
+    return true;
+}
+
+fn uninstallPackage(ctx: Ctx, venv_path: []const u8, package: []const u8, flags: Flags) !void {
+    const io = ctx.io;
+    const python_path = try Io.Dir.path.join(ctx.arena, &.{ venv_path, "bin", "python" });
     output.print(io, "Uninstalling '{s}'...", .{package});
     // The host's uv is not in a container image; the image's pip is used there.
     const uv = if (try launch.containerOf(ctx, venv_path) != null)
         null
     else
         try envbuild.resolveUv(ctx, addInstaller(ctx.arena, io, flags, venv_path));
-    const command: []const u8 = uv orelse "python";
+    const command: []const u8 = uv orelse python_path;
     const cmd_args: []const []const u8 = if (uv != null)
-        &.{ "pip", "uninstall", package }
+        &.{ "pip", "uninstall", "--python", python_path, package }
     else
         &.{ "-m", "pip", "uninstall", "-y", package };
     const term = launch.start(ctx, venv_path, command, cmd_args, .wait) catch |err| {
@@ -2098,12 +2121,11 @@ fn uninstallPackage(ctx: Ctx, venv_path: []const u8, package: []const u8, flags:
     if (!term.success()) {
         output.printError(
             io,
-            "Uninstalling '{s}' failed; it is no longer recorded, but still installed.",
+            "Uninstalling '{s}' failed.",
             .{package},
         );
         return error.ProcessError;
     }
-    return true;
 }
 
 test "pythonDisabled reads only an explicit false in a valid zenv.json" {
