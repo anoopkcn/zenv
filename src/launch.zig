@@ -36,10 +36,11 @@ pub fn start(
     command_args: []const []const u8,
     mode: Mode,
 ) !runtime.Term {
-    if (containerOf(ctx, venv_path)) |img| {
+    const spec = try loadSpec(ctx, venv_path);
+    if (spec.container) |img| {
         return execInContainer(ctx, img, venv_path, command, command_args, mode);
     }
-    if (try execDirect(ctx, venv_path, command, command_args, mode)) |term| return term;
+    if (try execDirect(ctx, &spec, command, command_args, mode)) |term| return term;
 
     const activate_path = try Io.Dir.path.join(
         ctx.arena,
@@ -49,19 +50,49 @@ pub fn start(
     return startCommand(ctx.io, argv, .{}, mode);
 }
 
-/// The container an env runs in, from its `zenv-env.json`; null for an env
-/// without one (or without a readable spec). Allocated in the arena.
-pub fn containerOf(ctx: Ctx, venv_path: []const u8) ?container.Image {
-    // Not deinit: the image's strings live on in the arena.
-    const parsed = envspec.read(ctx.arena, ctx.io, venv_path) orelse return null;
-    return parsed.value.container;
+pub fn loadSpec(ctx: Ctx, path: []const u8) !envspec.Spec {
+    const parsed = envspec.read(ctx.arena, ctx.io, path) orelse {
+        output.printError(ctx.io, "Cannot read {s}/{s}. Run 'zenv setup' before using this environment.", .{ path, envspec.file_name });
+        return error.MissingEnvSpec;
+    };
+    const spec = parsed.value;
+    if (!std.mem.eql(u8, path, spec.venv) or !std.mem.eql(u8, Io.Dir.path.basename(path), spec.name)) {
+        output.printError(ctx.io, "The environment at '{s}' was built at '{s}'. Run 'zenv setup' again.", .{ path, spec.venv });
+        return error.MissingEnvSpec;
+    }
+    const has_identity = for (spec.ops) |op| {
+        if (op.op == .set and std.mem.eql(u8, op.name, "ZENV_ENV_DIR") and std.mem.eql(u8, op.value, path)) break true;
+    } else false;
+    if (!has_identity) {
+        output.printError(ctx.io, "Missing environment identity at '{s}'. Run 'zenv setup {s}' again.", .{ path, spec.name });
+        return error.MissingEnvSpec;
+    }
+    for (spec.ops) |op| {
+        if (!std.mem.eql(u8, op.name, "VIRTUAL_ENV")) continue;
+        const cfg = try @import("venv.zig").readCfg(ctx.arena, ctx.io, path);
+        const py = try Io.Dir.path.join(ctx.arena, &.{ path, "bin", "python" });
+        const in_image = spec.container != null;
+        const has_python = if (in_image) runtime.lexists(ctx.io, py) else envspec.isExecutableFile(ctx.io, py);
+        const wrong_interpreter = !in_image and cfg.executable != null and
+            !std.mem.eql(u8, cfg.executable.?, Io.Dir.cwd().realPathFileAlloc(ctx.io, py, ctx.arena) catch "");
+        if (!has_python or wrong_interpreter or cfg.version == null or cfg.home == null or cfg.system_site != in_image) {
+            output.printError(ctx.io, "Incomplete Python environment at '{s}'. Rebuild it with 'zenv setup {s}'.", .{ path, spec.name });
+            return error.NoPython;
+        }
+        break;
+    }
+    return spec;
+}
+
+pub fn containerOf(ctx: Ctx, venv_path: []const u8) !?container.Image {
+    return (try loadSpec(ctx, venv_path)).container;
 }
 
 /// `run_runner` for a container: the activation script is "$1", the command
 /// what follows. ZENV_CONTAINER tells activate.sh that it is sourced in the
 /// image, where alone it activates a container env.
 const container_runner = "[ -r \"$1\" ] || { echo \"zenv: cannot read $1\" >&2; exit 1; }; " ++
-    "ZENV_CONTAINER=1; export ZENV_CONTAINER; . \"$1\" || :; shift; " ++
+    "ZENV_CONTAINER=1; export ZENV_CONTAINER; . \"$1\" || exit $?; shift; " ++
     // The shell's own message would be about `exec`.
     "command -v \"$1\" >/dev/null 2>&1 || { echo \"zenv: $1: command not found\" >&2; exit 127; }; " ++
     "exec \"$@\"";
@@ -134,13 +165,9 @@ fn startCommand(
     };
 }
 
-/// Direct launch: copy this process's environment, apply `zenv-env.json`,
-/// resolve `command` against the resulting PATH and start it, no shell
-/// involved. Returns null (caller falls back to bash) when the spec is missing
-/// or `envspec.directReason` reports a blocker, or when ZENV_RUN_SHELL=1.
 fn execDirect(
     ctx: Ctx,
-    venv_path: []const u8,
+    spec: *const envspec.Spec,
     command: []const u8,
     command_args: []const []const u8,
     mode: Mode,
@@ -153,7 +180,7 @@ fn execDirect(
             return null;
         }
     }
-    var child_env = try environ(ctx, venv_path) orelse return null;
+    var child_env = try directEnv(ctx, spec) orelse return null;
 
     const exe = try envspec.resolveCommand(allocator, io, command, child_env.get("PATH")) orelse {
         // Same status bash's `exec` gives for an unknown command.
@@ -163,24 +190,24 @@ fn execDirect(
     output.debug(io, "run: direct launch of {s}", .{exe});
 
     const argv = try std.mem.concat(allocator, []const u8, &.{ &.{command}, command_args });
-    return try startCommand(io, argv, .{ .environ_map = &child_env, .exe_path = exe }, mode);
+    return startCommand(io, argv, .{ .environ_map = &child_env, .exe_path = exe }, mode) catch |err| {
+        if (err == error.InvalidExe) {
+            const shell_args = try std.mem.concat(allocator, []const u8, &.{ &.{ "/bin/sh", exe }, command_args });
+            return try startCommand(io, shell_args, .{ .environ_map = &child_env }, mode);
+        }
+        output.printError(io, "Cannot run '{s}': {t}", .{ command, err });
+        return .{ .exited = if (err == error.FileNotFound) 127 else 126 };
+    };
 }
 
-/// This process's environment with `zenv-env.json` applied: what a direct
-/// launch in the env runs with, and what `zenv add` resolves packages in.
-/// Null when the spec is missing or `envspec.directReason` reports a blocker
-/// (activate.sh is needed then).
 pub fn environ(ctx: Ctx, venv_path: []const u8) !?std.process.Environ.Map {
+    const spec = try loadSpec(ctx, venv_path);
+    return directEnv(ctx, &spec);
+}
+
+fn directEnv(ctx: Ctx, spec: *const envspec.Spec) !?std.process.Environ.Map {
     const io = ctx.io;
     const allocator = ctx.arena;
-    const parsed = envspec.read(allocator, io, venv_path) orelse {
-        output.debug(io, "run: no usable {s}, using activate.sh", .{envspec.file_name});
-        return null;
-    };
-    defer parsed.deinit();
-    const spec = &parsed.value;
-
-    // Only the module cache needs the system identity; skip the lookup otherwise.
     const system: ?[]const u8 = if (spec.modules.len > 0) envspec.currentSystem(
         allocator,
         io,
@@ -196,16 +223,8 @@ pub fn environ(ctx: Ctx, venv_path: []const u8) !?std.process.Environ.Map {
     return env;
 }
 
-/// Shell snippet passed to `bash -c`. It sources the activation script (passed
-/// as the first positional parameter `$1`), drops it from the positionals, then
-/// `exec`s the user command (`$@`) so the command replaces the shell. Sourcing
-/// honors `module load` and any activate hooks; `exec` makes the command's exit
-/// status and signal disposition propagate directly back to zenv. A failing
-/// activate hook does not stop it, as it does not stop `source` in a shell.
-/// (activate.sh's one deliberate `return 1`, refusing a container env outside
-/// its image, is never reached here: `start` sends those into the image.)
 const run_runner = "[ -r \"$1\" ] || { echo \"zenv: cannot read $1\" >&2; exit 1; }; " ++
-    "source \"$1\" || :; shift; exec \"$@\"";
+    "source \"$1\" || exit $?; shift; exec \"$@\"";
 
 /// Builds the argv for `zenv run`: the user command and its arguments are passed
 /// to `bash -c` as positional parameters, never interpolated into a script. Because

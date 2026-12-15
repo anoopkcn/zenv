@@ -164,7 +164,7 @@ pub fn run(c: Ctx, options: Options) !void {
     // The image's interpreter is described now: what the venv is made from
     // also tells whether an existing venv is kept.
     var image_python: ?venv.Interpreter = null;
-    const chosen = if (opts.box) |b| blk: {
+    var chosen = if (opts.box) |b| blk: {
         const found = try imagePython(c, b, opts.venv_dir, &env);
         image_python = found.interpreter;
         break :blk found.chosen;
@@ -185,7 +185,10 @@ pub fn run(c: Ctx, options: Options) !void {
         module_python.?.version
     else
         capture(c, null, &.{ chosen.path, "--version" }, &env);
-    if (chosen_version) |v| info(c, "Version: {s}", .{v});
+    if (chosen_version) |v| {
+        chosen.version = std.mem.cutPrefix(u8, std.mem.trim(u8, v, " \n\t\r"), "Python ");
+        info(c, "Version: {s}", .{v});
+    }
     if (opts.requires_python) |rp| try checkRequiresPython(
         c,
         opts,
@@ -1183,6 +1186,7 @@ fn fallbackPython(c: Ctx, cfg: *const config.Env, flags: Flags) !?Fallback {
 }
 
 const Chosen = struct {
+    version: ?[]const u8 = null,
     path: []const u8,
     description: []const u8,
     /// Which step of selectPython found it, or `image` for imagePython.
@@ -1327,7 +1331,7 @@ fn selectPython(
 fn venvUsable(c: Ctx, venv_dir: []const u8, in_image: bool) !bool {
     const join = Io.Dir.path.join;
     const py = try join(c.arena, &.{ venv_dir, "bin", "python" });
-    return (if (in_image) runtime.lexists(c.io, py) else runtime.isFile(c.io, py)) and
+    return (if (in_image) runtime.lexists(c.io, py) else envspec.isExecutableFile(c.io, py)) and
         runtime.isFile(c.io, try join(c.arena, &.{ venv_dir, "bin", "activate" }));
 }
 
@@ -1340,14 +1344,20 @@ fn keepsVenv(c: Ctx, venv_dir: []const u8, chosen: Chosen, image_id: ?[]const u8
     const in_image = image_id != null;
     if (!try venvUsable(c, venv_dir, in_image)) return false;
     const cfg = try venv.readCfg(c.arena, c.io, venv_dir);
-    if (cfg.system_site != in_image) return false;
+    if (cfg.system_site != in_image or cfg.home == null) return false;
     if (image_id) |want_img| {
         if (!std.mem.eql(u8, cfg.image_id orelse "", want_img)) return false;
     }
-    const made_from = cfg.executable orelse return true;
+    const version = cfg.version orelse return false;
+    if (chosen.version) |expected| if (!std.mem.eql(u8, version, expected)) return false;
+    const made_from = cfg.executable orelse return false;
     const want = chosen.real orelse
-        (Io.Dir.cwd().realPathFileAlloc(c.io, chosen.path, c.arena) catch return true);
-    return std.mem.eql(u8, made_from, want);
+        (Io.Dir.cwd().realPathFileAlloc(c.io, chosen.path, c.arena) catch return false);
+    if (!std.mem.eql(u8, made_from, want)) return false;
+    if (in_image) return true;
+    const exe = try Io.Dir.path.join(c.arena, &.{ venv_dir, "bin", "python" });
+    const target = Io.Dir.cwd().realPathFileAlloc(c.io, exe, c.arena) catch return false;
+    return std.mem.eql(u8, target, want);
 }
 
 /// Keeps a working venv of the chosen interpreter (`keepsVenv`); otherwise

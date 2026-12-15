@@ -1012,7 +1012,7 @@ pub fn handleActivate(
     // activate-script path that the shell sources.
     try autosetup.ensureUpToDate(ctx, registry.get(ref));
     const entry = registry.get(ref);
-    if (launch.containerOf(ctx, entry.venv_path) != null) {
+    if (try launch.containerOf(ctx, entry.venv_path) != null) {
         output.printError(
             io,
             "'{s}' runs in a container image, which activation cannot enter. For a shell in it: zenv run {s} bash",
@@ -1055,7 +1055,7 @@ fn activateAuto(
     };
     const entry = registry.get(ref);
     // A container env cannot be activated; on every cd, silence beats an error.
-    if (launch.containerOf(ctx, entry.venv_path) != null) return;
+    if ((launch.containerOf(ctx, entry.venv_path) catch return) != null) return;
     if (autosetup.isStale(ctx, entry) catch false) {
         output.rawErr(
             io,
@@ -1459,22 +1459,16 @@ pub fn handleRun(
         return error.ArgsError;
     }
 
-    const command = args[3];
-    const command_args = args[4..];
+    const offset: usize = if (std.mem.eql(u8, args[3], "--")) 4 else 3;
+    const command = try argAt(io, args, offset, "Expected a command after '--'.");
+    const command_args = args[offset + 1 ..];
 
     const ref = try resolve(ctx, registry, args[2]);
     // Rebuild the env first if its config/dependency files changed (silent).
     try autosetup.ensureUpToDate(ctx, registry.get(ref));
     const venv_path = registry.get(ref).venv_path;
 
-    // The command replaces zenv (exec), so its exit status and signals reach
-    // the caller as if it ran directly, and a signal sent to this pid (e.g. a
-    // Jupyter kernel interrupt) reaches the command instead of ending zenv
-    // under it. launch.start returns only when the command was not found.
-    const term = launch.start(ctx, venv_path, command, command_args, .replace) catch |err| {
-        output.printError(io, "Failed to run command: {t}", .{err});
-        return err;
-    };
+    const term = try launch.start(ctx, venv_path, command, command_args, .replace);
     switch (term) {
         .exited => |code| std.process.exit(code),
         else => std.process.exit(1),
@@ -1566,7 +1560,7 @@ pub fn handleAdd(
         return error.NoPython;
     }
     // A container env installs inside its image (its bin/python points there).
-    if (launch.containerOf(ctx, entry.venv_path) != null) {
+    if (try launch.containerOf(ctx, entry.venv_path) != null) {
         if (flags.dry_run) {
             output.printError(
                 io,
@@ -2038,7 +2032,7 @@ pub fn handleRemove(
             "'{s}' stays installed: it is still recorded in {s}.",
             .{ package, e.where },
         );
-    } else if (launch.containerOf(ctx, entry.venv_path) != null or
+    } else if (try launch.containerOf(ctx, entry.venv_path) != null or
         try venvHasPython(allocator, io, entry.venv_path))
     {
         // (A container env's interpreter link resolves only in its image.)
@@ -2135,7 +2129,7 @@ fn uninstallPackage(ctx: Ctx, venv_path: []const u8, package: []const u8, flags:
     if (flags.dry_run) return true;
     output.print(io, "Uninstalling '{s}'...", .{package});
     // The host's uv is not in a container image; the image's pip is used there.
-    const uv = if (launch.containerOf(ctx, venv_path) != null)
+    const uv = if (try launch.containerOf(ctx, venv_path) != null)
         null
     else
         try envbuild.resolveUv(ctx, addInstaller(ctx.arena, io, flags, venv_path));
@@ -2591,7 +2585,7 @@ fn handleJupyterCreate(
     // Rebuild the env first if its config/dependency files changed (silent), so
     // the kernel is created against an up-to-date environment.
     try autosetup.ensureUpToDate(ctx, entry);
-    if (launch.containerOf(ctx, entry.venv_path)) |img| {
+    if (try launch.containerOf(ctx, entry.venv_path)) |img| {
         if (img.runtime == .docker) return noDockerKernel(io, entry.env_name);
     }
 

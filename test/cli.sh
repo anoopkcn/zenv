@@ -24,6 +24,27 @@ cat >zenv.json <<'JSON'
 JSON
 "$zenv" setup one >log
 envdir="$root/shared/one"
+test "$("$zenv" run one -- printenv MARK)" = before
+printf 'echo script-ok\n' >program
+chmod +x program
+test "$("$zenv" run one ./program)" = script-ok
+chmod -x program
+status=0
+"$zenv" run one ./program 2>error || status=$?
+test "$status" = 126
+test "$(wc -l <error)" -eq 1
+cp "$envdir/zenv-env.json" spec
+for broken in missing invalid unsupported; do
+    case "$broken" in
+        missing) mv "$envdir/zenv-env.json" hidden ;;
+        invalid) echo broken >"$envdir/zenv-env.json" ;;
+        unsupported) echo '{"format":99,"name":"one","venv":"/tmp","ops":[]}' >"$envdir/zenv-env.json" ;;
+    esac
+    reject run one touch escaped
+    test ! -e escaped
+done
+cp spec "$envdir/zenv-env.json"
+
 script=$("$zenv" activate one)
 (
     export LIST=there

@@ -277,6 +277,7 @@ pub fn createFrom(
 /// Fields extracted from a pyvenv.cfg body. Slices point INTO the input.
 pub const Cfg = struct {
     version: ?[]const u8 = null,
+    home: ?[]const u8 = null,
     path: ?[]const u8 = null,
     executable: ?[]const u8 = null,
     image_id: ?[]const u8 = null,
@@ -300,6 +301,7 @@ fn parsePyvenvCfg(content: []const u8) Cfg {
         const raw_key, const raw_val = std.mem.cutScalar(u8, line, '=') orelse continue;
         const key = std.mem.trim(u8, raw_key, " \t\r");
         const val = std.mem.trim(u8, raw_val, " \t\r");
+        if (val.len == 0) continue;
         if (std.mem.eql(u8, key, "version")) {
             version = val;
         } else if (std.mem.eql(u8, key, "executable")) {
@@ -326,6 +328,7 @@ fn parsePyvenvCfg(content: []const u8) Cfg {
 
     return .{
         .version = version,
+        .home = home,
         .path = path,
         .executable = executable,
         .image_id = image_id,
