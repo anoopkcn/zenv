@@ -26,6 +26,30 @@ const jsonc = @import("jsonc.zig");
 
 pub const max_file_size = 10 * 1024 * 1024;
 
+pub const Edit = struct {
+    path: []const u8,
+    original: ?[]const u8,
+    updated: []const u8,
+
+    fn check(self: Edit, ctx: runtime.Ctx, expected: ?[]const u8) !void {
+        const current = Io.Dir.cwd().readFileAlloc(ctx.io, self.path, ctx.arena, .limited(max_file_size)) catch |err| switch (err) {
+            error.FileNotFound => if (expected == null) return else return error.EnvironmentChanged,
+            else => return err,
+        };
+        if (expected == null or !std.mem.eql(u8, current, expected.?)) return error.EnvironmentChanged;
+    }
+
+    pub fn apply(self: Edit, ctx: runtime.Ctx) !void {
+        try self.check(ctx, self.original);
+        try runtime.writeManifest(ctx.io, self.path, self.updated);
+    }
+
+    pub fn restore(self: Edit, ctx: runtime.Ctx) !void {
+        try self.check(ctx, self.updated);
+        if (self.original) |data| try runtime.writeManifest(ctx.io, self.path, data) else try Io.Dir.cwd().deleteFile(ctx.io, self.path);
+    }
+};
+
 /// What a `removeFrom...` function does with the entries it finds: `check`
 /// only reports them and leaves the file alone.
 pub const Removal = enum { check, remove };

@@ -11,6 +11,10 @@ const Environ = std.process.Environ;
 /// identifiers: 1-255 of `[A-Za-z0-9_.-]`, and not `.` (the current-directory
 /// shortcut) or `..`.
 pub fn isValidEnvName(name: []const u8) bool {
+    return isValidDirectoryName(name) and name[0] != '-' and !std.mem.eql(u8, name, "base_dir");
+}
+
+pub fn isValidDirectoryName(name: []const u8) bool {
     if (name.len == 0 or name.len > 255) return false;
     if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
     for (name) |c| {
@@ -21,7 +25,7 @@ pub fn isValidEnvName(name: []const u8) bool {
 
 test "isValidEnvName" {
     try std.testing.expect(isValidEnvName("my-env_1.2"));
-    for ([_][]const u8{ "", ".", "..", "a b", "a/b", "../x", "x\n" }) |bad| try std.testing.expect(
+    for ([_][]const u8{ "", ".", "..", "-bad", "base_dir", "a b", "a/b", "../x", "x\n" }) |bad| try std.testing.expect(
         !isValidEnvName(bad),
     );
 }

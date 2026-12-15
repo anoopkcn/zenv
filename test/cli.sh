@@ -19,11 +19,54 @@ reject() {
 }
 
 cd "a project"
+mkdir -p src/bin src/lib src/include
+touch src/{bin,lib,include}/keep
+echo keep >src/.gitignore
+echo '{"base_dir":".","src":{"target_machines":["*"]}}' >zenv.json
+reject setup src
+echo '{"base_dir":".","src":{"target_machines":["*"],"python":false}}' >zenv.json
+reject setup src
+reject register src
+for part in bin lib include; do test -f "src/$part/keep"; done
+grep -qx keep src/.gitignore
+test ! -e src/.zenv.owner
+ln -s "$root/other" link
+echo '{"base_dir":"link/..","a":{"target_machines":["*"],"python":false}}' >zenv.json
+mkdir "$root/a"
+cd "$root/a"
+ln -s "$root/other" link
+cp "$root/a project/zenv.json" .
+reject setup a
+test ! -e .zenv.owner
+cd "$root/a project"
+reject init base_dir
+
 cat >zenv.json <<'JSON'
 {"base_dir":"../shared","one":{"target_machines":["*"],"python":false,"env":{"MARK":"before","EXPANDED":"${HOME}","LIST":{"prepend":"here"},"DIRS":"${ZENV_ENV_DIR} ${ZENV_ENV_DIR}"}}}
 JSON
 "$zenv" setup one >log
 envdir="$root/shared/one"
+cp "$ZENV_DIR/registry.json" saved
+cp zenv.json original
+reject rm one --dry-run
+reject rm one extra
+reject rename one --dry-run
+reject rename one two extra
+reject deregister one extra
+reject alias create one nick extra
+reject alias remove nick extra
+reject jupyter remove one extra
+reject add one dep extra
+reject remove one dep extra
+cmp original zenv.json
+cmp saved "$ZENV_DIR/registry.json"
+test -f "$envdir/activate.sh"
+cp zenv.json ../other
+(cd ../other && reject setup one)
+mv "$envdir/.zenv.owner" legacy-owner
+(cd ../other && reject setup one)
+"$zenv" setup one >log
+test -s "$envdir/.zenv.owner"
 test "$("$zenv" run one -- printenv MARK)" = before
 printf 'echo script-ok\n' >program
 chmod +x program
@@ -73,6 +116,23 @@ if command -v tcsh >/dev/null; then
     test "$(LIST=$'a\nb' MARK=$'first\nsecond' tcsh -f check.csh)" = $'here:a\nb\nfirst\nsecond\na\nb'
 fi
 
+echo malformed >zenv.json
+reject rename one two
+test -f "$root/shared/one/activate.sh"
+cp original project.json
+chmod 600 project.json
+ln -sf project.json zenv.json
+"$zenv" rename one two >log
+test -L zenv.json
+test -z "$(find project.json ! -perm 0600)"
+test "$("$zenv" run two printenv DIRS)" = "$root/a project/../shared/two $root/a project/../shared/two"
+"$zenv" rm two >log
+test ! -e "$root/shared/two"
+
+cd "$root/other"
+echo '{"other":{"target_machines":["impossible-machine-42"],"python":false}}' >zenv.json
+"$zenv" setup other --no-host >log
+test -z "$("$zenv" activate --auto .)"
 cat >zenv.json <<'JSON'
 {"broken":{"target_machines":["*"],"modules":["missing"],"python":false},"optional":{"target_machines":["*"],"python":false,"activate":{"commands":["false"]}}}
 JSON

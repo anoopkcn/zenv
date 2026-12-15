@@ -7,6 +7,7 @@ const Flags = cli.Flags;
 const Flag = cli.Flag;
 const positional = cli.positional;
 const unknownFlag = cli.unknownFlag;
+const ownership = @import("ownership.zig");
 const paths = @import("paths.zig");
 const host = @import("host.zig");
 const deps = @import("deps.zig");
@@ -118,7 +119,11 @@ fn joinedList(comptime T: type, list: []const T) std.fmt.Alt([]const T, struct {
     return .{ .data = list };
 }
 
-/// `args[i]`, or `error.ArgsError` after printing `message`.
+fn unexpected(io: Io, arg: []const u8) error{ArgsError} {
+    output.printError(io, "Unexpected argument '{s}'.", .{arg});
+    return error.ArgsError;
+}
+
 fn argAt(
     io: Io,
     args: []const []const u8,
@@ -297,6 +302,8 @@ fn initConfig(
     const io = ctx.io;
     const cwd = Io.Dir.cwd();
     const config_path = "zenv.json";
+    const config_lock = try runtime.lockPath(ctx, config_path);
+    defer config_lock.close(io);
 
     // Point dependency_file at an existing requirements.txt, else pyproject.toml.
     var dependency_file: ?[]const u8 = null;
@@ -364,7 +371,7 @@ fn requireValidEnvName(io: Io, name: []const u8) error{InvalidEnvironmentName}!v
     if (paths.isValidEnvName(name)) return;
     output.printError(
         io,
-        "Invalid environment name '{s}'. Use only letters, digits, '-', '_' and '.'.",
+        "Invalid environment name '{s}'. Use letters, digits, '-', '_' or '.'. A leading dash and the names '.', '..' and 'base_dir' are reserved.",
         .{name},
     );
     return error.InvalidEnvironmentName;
@@ -444,6 +451,10 @@ pub fn handleInit(ctx: Ctx, args: []const []const u8) void {
     };
     requireValidEnvName(io, env_name) catch std.process.exit(1);
 
+    if (positional(args, 2)) |arg| {
+        output.printError(io, "Unexpected argument '{s}'.", .{arg});
+        std.process.exit(1);
+    }
     const python_env = !Flags.parse(args).no_python;
     const outcome = initConfig(
         ctx,
@@ -542,9 +553,27 @@ pub fn handleSetup(ctx: Ctx, registry: *Registry, args: []const []const u8) !voi
         );
         std.process.exit(1);
     }
+    if (positional(args, if (flags.init_mode) 2 else 1)) |arg| return unexpected(io, arg);
     if (flags.init_mode) setupInit(ctx, args, flags);
     var file = try validation.load(allocator, io, "zenv.json", ctx.getEnv("HOME"), .loud);
     defer file.deinit(allocator);
+    const setup_cwd = try std.process.currentPathAlloc(io, allocator);
+    const env_name = positional(args, 0) orelse {
+        output.printError(io, "Missing environment name. Usage: zenv setup <name>", .{});
+        return error.ArgsError;
+    };
+    try requireValidEnvName(io, env_name);
+    const env_dir_path = try paths.venvPath(allocator, setup_cwd, file.project.base_dir, env_name);
+    try refuseEnvDirOverlap(ctx, env_dir_path, setup_cwd, "set up");
+    const lock_file = try runtime.lockPath(ctx, env_dir_path);
+    defer lock_file.close(io);
+    const current_config = try Io.Dir.cwd().readFileAlloc(io, "zenv.json", allocator, .limited(manifest.max_file_size));
+    if (!std.mem.eql(u8, file.content, current_config)) {
+        const fresh = try validation.load(allocator, io, "zenv.json", ctx.getEnv("HOME"), .loud);
+        file.deinit(allocator);
+        file = fresh;
+        if (!std.mem.eql(u8, env_dir_path, try paths.venvPath(allocator, setup_cwd, file.project.base_dir, env_name))) return error.EnvironmentChanged;
+    }
     const project = &file.project;
 
     // Log the detected flags
@@ -569,9 +598,7 @@ pub fn handleSetup(ctx: Ctx, registry: *Registry, args: []const []const u8) !voi
     }
 
     // Get and validate the environment config
-    const env_config = try selectEnv(ctx, project, args, flags);
-    // Non-null: selectEnv just errored otherwise.
-    const env_name = positional(args, 0).?;
+    const env_config = try selectEnv(ctx, project, env_name, flags);
     try refuseAliasName(io, registry, env_name);
     const groups = try cli.groups(allocator, args);
 
@@ -585,29 +612,11 @@ pub fn handleSetup(ctx: Ctx, registry: *Registry, args: []const []const u8) !voi
     const targets = env_config.target_machines.items;
     const display_target = if (targets.len > 0) targets[0] else "any";
 
-    // Set up logging to a file inside the environment directory. Setup runs in
-    // the project directory, so cwd is the anchor for a relative base_dir.
-    const setup_cwd = try std.process.currentPathAlloc(io, allocator);
-    defer allocator.free(setup_cwd);
-
-    const env_dir_path = try paths.venvPath(allocator, setup_cwd, project.base_dir, env_name);
-    defer allocator.free(env_dir_path);
-
-    // Refuse an env directory that is, or holds, the project or zenv's global
-    // state (e.g. base_dir ".." puts the env on the project itself, and
-    // `zenv setup` from $HOME with the default base_dir would write next to
-    // registry.json). Setup would write over them and `zenv rm` delete them.
-    // Guard here, before any logging or directory creation.
-    try refuseEnvDirOverlap(ctx, env_dir_path, setup_cwd, "set up");
-
-    // The env directory holds the setup lock and log, so it is created first.
-    // The exclusive lock serializes concurrent `zenv setup` and auto-setup
-    // runs targeting the same environment.
+    try ownership.check(ctx, env_dir_path, setup_cwd, env_name, true);
     try Io.Dir.cwd().createDirPath(io, env_dir_path);
-    const lock_path = try Io.Dir.path.join(allocator, &.{ env_dir_path, ".zenv.lock" });
-    defer allocator.free(lock_path);
-    const lock_file = try Io.Dir.cwd().createFile(io, lock_path, .{ .truncate = false, .lock = .exclusive });
-    defer lock_file.close(io);
+    try refuseEnvDirOverlap(ctx, env_dir_path, setup_cwd, "set up");
+    try ownership.check(ctx, env_dir_path, setup_cwd, env_name, true);
+    try ownership.write(ctx, env_dir_path, setup_cwd, env_name);
 
     const log_path = try Io.Dir.path.join(allocator, &.{ env_dir_path, "zenv_setup.log" });
     defer allocator.free(log_path);
@@ -660,9 +669,7 @@ pub fn handleSetup(ctx: Ctx, registry: *Registry, args: []const []const u8) !voi
     // Create Jupyter kernel if requested, for the entry just registered.
     if (flags.create_jupyter_kernel) {
         const run_as = if (registry.find(env_name, setup_cwd)) |ref| registry.launchIdentifier(ref) else env_name;
-        jupyter.createKernel(ctx, env_name, env_dir_path, run_as, null, null) catch |err| {
-            output.printError(io, "Failed to create Jupyter kernel: {t}", .{err});
-        };
+        try jupyter.ensureKernel(ctx, env_name, env_dir_path, run_as);
     }
 
     // Record the build so run/activate/cd/jupyter can detect config drift
@@ -696,20 +703,8 @@ fn printUsage(io: Io, env_config: *const config.Env, env_name: []const u8) void 
 /// its `modules_file` (if any) read into `modules`, after checking the current
 /// host against its target_machines unless `--no-host` was given. Prints why
 /// and returns an error when any step fails.
-fn selectEnv(
-    ctx: Ctx,
-    project: *config.Project,
-    args: []const []const u8,
-    flags: Flags,
-) !*const config.Env {
+fn selectEnv(ctx: Ctx, project: *config.Project, env_name: []const u8, flags: Flags) !*const config.Env {
     const io = ctx.io;
-    // First positional after the command — NOT args[2], which may be a flag
-    // (e.g. `zenv setup --init myenv`).
-    const env_name = positional(args, 0) orelse {
-        output.printError(io, "Missing environment name argument for command '{s}'", .{args[1]});
-        return error.ArgsError;
-    };
-
     const env_config = project.environments.getPtr(env_name) orelse {
         output.printError(io, "Environment '{s}' not found in configuration.", .{env_name});
         return error.EnvironmentNotFound;
@@ -1055,6 +1050,9 @@ fn activateAuto(
     };
     const entry = registry.get(ref);
     // A container env cannot be activated; on every cd, silence beats an error.
+    const hostname = host.getSystemHostname(allocator, io, ctx.env) catch return;
+    if (!host.matchesTargets(hostname, entry.target_machines_str)) return;
+    if (!(ownership.matches(ctx, entry.venv_path, entry.project_dir, entry.env_name, false) catch false)) return;
     if ((launch.containerOf(ctx, entry.venv_path) catch return) != null) return;
     if (autosetup.isStale(ctx, entry) catch false) {
         output.rawErr(
@@ -1228,6 +1226,7 @@ pub fn handleRegister(ctx: Ctx, registry: *Registry, args: []const []const u8) !
     try refuseAliasName(io, registry, env_name);
 
     try checkFlags(io, args, &register_flags);
+    if (positional(args, 1)) |arg| return unexpected(io, arg);
     const flags = Flags.parse(args);
 
     if (flags.skip_hostname_check) {
@@ -1246,14 +1245,9 @@ pub fn handleRegister(ctx: Ctx, registry: *Registry, args: []const []const u8) !
         return err;
     };
 
-    try refuseEnvDirOverlap(
-        ctx,
-        try paths.venvPath(ctx.arena, cwd_path, project.base_dir, env_name),
-        cwd_path,
-        "register",
-    );
-
-    // Register the environment in the global registry (persists internally).
+    const env_path = try paths.venvPath(ctx.arena, cwd_path, project.base_dir, env_name);
+    try refuseEnvDirOverlap(ctx, env_path, cwd_path, "register");
+    try ownership.check(ctx, env_path, cwd_path, env_name, true);
     registry.register(
         env_name,
         cwd_path,
@@ -1274,6 +1268,7 @@ pub fn handleDeregister(
     registry: *Registry,
     args: []const []const u8,
 ) !void {
+    if (args.len > 3) return unexpected(ctx.io, args[3]);
     const io = ctx.io;
     const allocator = ctx.arena;
     const ref = try resolveArg(ctx, registry, args, "deregister <name|id|.>");
@@ -1347,9 +1342,10 @@ pub fn handlePython(ctx: Ctx, args: []const []const u8) !void {
                 output.print(io, "Usage: zenv python pin <version>", .{});
                 return error.ArgsError;
             }
+            if (args.len > 4) return unexpected(io, args[4]);
             try python.pin(ctx, args[3]);
         },
-        .unpin => try python.unpin(ctx),
+        .unpin => if (args.len > 3) return unexpected(io, args[3]) else try python.unpin(ctx),
         .ls, .list => try python.listInstalled(ctx),
     }
 }
@@ -1385,42 +1381,25 @@ fn refuseEnvDirOverlap(
     return error.EnvDirOverlap;
 }
 
-/// Whether `dir` looks like an env zenv built: it holds a file only setup
-/// writes. A missing dir counts as one (nothing to delete).
-fn isEnvDir(io: Io, allocator: Allocator, dir: []const u8) !bool {
-    if (!runtime.lexists(io, dir)) return true;
-    for ([_][]const u8{ envspec.file_name, ".zenv.stamp", "zenv_setup.log" }) |marker| {
-        if (runtime.lexists(io, try Io.Dir.path.join(allocator, &.{ dir, marker }))) return true;
-    }
-    return false;
-}
-
 pub fn handleRm(
     ctx: Ctx,
     registry: *Registry,
     args: []const []const u8,
 ) !void {
+    if (args.len > 3) return unexpected(ctx.io, args[3]);
     const io = ctx.io;
     const allocator = ctx.arena;
     const ref = try resolveArg(ctx, registry, args, "rm <name|id>");
+    const lock = try runtime.lockPath(ctx, registry.get(ref).venv_path);
+    defer lock.close(io);
 
-    // Delete only what setup made: never the project or zenv's own state, and
-    // never a directory without a file setup writes (an entry registered over
-    // something else). `zenv deregister` still drops such an entry.
     {
         const entry = registry.get(ref);
         refuseEnvDirOverlap(ctx, entry.venv_path, entry.project_dir, "remove") catch |err| {
             output.printError(io, "'zenv deregister {s}' drops the entry and keeps the files.", .{entry.env_name});
             return err;
         };
-        if (!try isEnvDir(io, allocator, entry.venv_path)) {
-            output.printError(
-                io,
-                "Refusing to remove '{s}': it does not look like a zenv environment. 'zenv deregister {s}' drops the entry and keeps the files.",
-                .{ entry.venv_path, entry.env_name },
-            );
-            return error.EnvDirOverlap;
-        }
+        try ownership.check(ctx, entry.venv_path, entry.project_dir, entry.env_name, false);
     }
 
     // deregister returns the owned, detached entry, so venv_path stays
@@ -1466,7 +1445,8 @@ pub fn handleRun(
     const ref = try resolve(ctx, registry, args[2]);
     // Rebuild the env first if its config/dependency files changed (silent).
     try autosetup.ensureUpToDate(ctx, registry.get(ref));
-    const venv_path = registry.get(ref).venv_path;
+    const entry = registry.get(ref);
+    const venv_path = entry.venv_path;
 
     const term = try launch.start(ctx, venv_path, command, command_args, .replace);
     switch (term) {
@@ -1502,6 +1482,7 @@ pub fn handleAdd(
         return error.ArgsError;
     };
     try checkFlags(io, args, &add_flags);
+    if (positional(args, 2)) |arg| return unexpected(io, arg);
     const flags = Flags.parse(args);
     const group = try addGroup(allocator, io, args, flags);
 
@@ -1943,6 +1924,7 @@ pub fn handleRemove(
         return error.ArgsError;
     };
     try checkFlags(io, args, &remove_flags);
+    if (positional(args, 2)) |arg| return unexpected(io, arg);
     const flags = Flags.parse(args);
     const group = try addGroup(allocator, io, args, flags);
     // A version or extras given with the name do not matter.
@@ -2206,7 +2188,8 @@ pub fn handleClean(
         }
     }
     const entry = registry.get(try resolveArg(ctx, registry, args, usage));
-    const env_dir = entry.venv_path;
+    const env_dir = try paths.canonical(a, io, entry.venv_path);
+    try ownership.check(ctx, entry.venv_path, entry.project_dir, entry.env_name, false);
     const verb: []const u8 = if (dry_run) "Would remove" else "Removed";
     var total: clean.Found = .{};
 
@@ -2395,6 +2378,7 @@ fn handleAliasCreate(
     registry: *Registry,
     args: []const []const u8,
 ) !void {
+    if (args.len > 5) return unexpected(ctx.io, args[5]);
     const io = ctx.io;
     const allocator = ctx.arena;
     const env_identifier = try argAt(
@@ -2456,6 +2440,7 @@ fn handleAliasRemove(
     registry: *Registry,
     args: []const []const u8,
 ) !void {
+    if (args.len > 4) return unexpected(io, args[4]);
     const alias_name = try argAt(
         io,
         args,
@@ -2604,6 +2589,7 @@ fn handleJupyterRemove(
     registry: *const Registry,
     args: []const []const u8,
 ) !void {
+    if (args.len > 4) return unexpected(ctx.io, args[4]);
     const io = ctx.io;
     // Resolve through the registry so aliases/ids work. Only a name that is not
     // registered at all falls back to the raw name (a kernel whose environment
@@ -2632,6 +2618,7 @@ pub fn handleRename(
     registry: *Registry,
     args: []const []const u8,
 ) !void {
+    if (args.len > 4) return unexpected(ctx.io, args[4]);
     const io = ctx.io;
     const allocator = ctx.arena;
     if (args.len < 4) {
@@ -2659,22 +2646,16 @@ pub fn handleRename(
     defer allocator.free(old_venv_path);
     const project_dir = try allocator.dupe(u8, registry.get(ref).project_dir);
     defer allocator.free(project_dir);
+    const config_path = try Io.Dir.path.join(allocator, &.{ project_dir, "zenv.json" });
+    const config_lock = try runtime.lockPath(ctx, config_path);
+    defer config_lock.close(io);
+    const env_lock = try runtime.lockPath(ctx, old_venv_path);
+    defer env_lock.close(io);
+    try ownership.check(ctx, old_venv_path, project_dir, old_name, false);
 
-    // The project's zenv.json gets the new name too, so it must not define
-    // that name already (the env would then run with the other entry's config).
-    {
-        const config_path = try Io.Dir.path.join(allocator, &.{ project_dir, "zenv.json" });
-        if (manifest.ZenvJson.read(allocator, io, config_path)) |file| {
-            if (file.root.contains(new_name)) {
-                output.printError(
-                    io,
-                    "{s} already defines '{s}'. Pick another name, or remove that entry first.",
-                    .{ config_path, new_name },
-                );
-                return error.EnvironmentAlreadyExists;
-            }
-        } else |_| {}
-    }
+    const config_edit = try prepareRename(ctx, old_name, new_name, config_path);
+    const old_id = try allocator.dupe(u8, registry.get(ref).id);
+    const old_launcher = try allocator.dupe(u8, registry.launchIdentifier(ref));
 
     const parent_dir = std.Io.Dir.path.dirname(old_venv_path) orelse {
         output.printError(io, "Invalid virtual environment path", .{});
@@ -2683,6 +2664,13 @@ pub fn handleRename(
     const new_venv_path = try Io.Dir.path.join(allocator, &.{ parent_dir, new_name });
     defer allocator.free(new_venv_path);
 
+    try refuseEnvDirOverlap(ctx, new_venv_path, project_dir, "rename");
+    if (runtime.lexists(io, new_venv_path)) {
+        output.printError(io, "New environment directory already exists: {s}", .{new_venv_path});
+        return error.PathAlreadyExists;
+    }
+    const destination_lock = try runtime.lockPath(ctx, new_venv_path);
+    defer destination_lock.close(io);
     if (Io.Dir.cwd().access(io, new_venv_path, .{})) |_| {
         output.printError(io, "New environment directory already exists: {s}", .{new_venv_path});
         return error.PathAlreadyExists;
@@ -2704,7 +2692,8 @@ pub fn handleRename(
     // An env that is up to date now must not rebuild after the rename: the
     // build record hashes the env's name.
     const change = try autosetup.Change.begin(ctx, registry.get(ref));
-    const has_jupyter_kernel = jupyter.hasKernel(ctx, old_name);
+    if (config_edit) |edit| try edit.apply(ctx);
+    errdefer if (config_edit) |edit| edit.restore(ctx) catch output.printError(io, "Could not restore {s}.", .{edit.path});
 
     output.print(io, "Renaming environment '{s}' to '{s}'...", .{ old_name, new_name });
 
@@ -2714,56 +2703,25 @@ pub fn handleRename(
         return error.IoError;
     };
 
-    updateGeneratedScripts(ctx, new_name, old_venv_path, new_venv_path) catch |err| {
+    errdefer {
         undoMove(ctx, old_name, new_venv_path, old_venv_path);
-        return err;
-    };
-
-    registry.rename(&ref, new_name) catch |err| {
-        undoMove(ctx, old_name, new_venv_path, old_venv_path);
-        switch (err) {
-            error.EnvironmentAlreadyExists => output.printError(
-                io,
-                "'{s}' is already an environment name, alias or id.",
-                .{new_name},
-            ),
-            else => output.printError(io, "Failed to update registry: {t}", .{err}),
-        }
-        return err;
-    };
-
-    if (has_jupyter_kernel) {
-        jupyter.renameKernel(ctx, old_name, new_name) catch |err| {
-            registry.rename(&ref, old_name) catch {}; // re-saves; ref is kept current
-            undoMove(ctx, old_name, new_venv_path, old_venv_path);
-            switch (err) {
-                error.KernelExists => output.printError(
-                    io,
-                    "Jupyter kernel '{s}' already exists",
-                    .{new_name},
-                ),
-                else => output.printError(io, "Failed to rename Jupyter kernel: {t}", .{err}),
-            }
-            return err;
-        };
+        ownership.write(ctx, old_venv_path, project_dir, old_name) catch output.printError(io, "Could not restore ownership for '{s}'.", .{old_name});
     }
+    try updateGeneratedScripts(ctx, new_name, old_venv_path, new_venv_path);
+    try ownership.write(ctx, new_venv_path, project_dir, new_name);
+    registry.rename(&ref, new_name) catch |err| {
+        output.printError(io, "Failed to update registry ({t}).", .{err});
+        return err;
+    };
+    errdefer registry.rename(&ref, old_name) catch output.printError(io, "Could not restore the registration for '{s}'.", .{old_name});
+    jupyter.renameKernels(ctx, old_name, new_name, old_id, old_launcher, registry.launchIdentifier(ref)) catch |err| {
+        output.printError(io, "Could not update Jupyter kernels ({t}).", .{err});
+        return err;
+    };
 
     output.print(io, "Environment renamed successfully!", .{});
     output.print(io, "  Name: {s} → {s}", .{ old_name, new_name });
     output.print(io, "  Directory: {s} → {s}", .{ old_venv_path, new_venv_path });
-    if (has_jupyter_kernel) {
-        output.print(io, "  Jupyter kernel: zenv-{s} → zenv-{s}", .{ old_name, new_name });
-    }
-    output.print(io, "  Generated scripts updated", .{});
-
-    updateLocalConfigs(ctx, old_name, new_name, project_dir) catch |err| {
-        output.printError(
-            io,
-            "Environment renamed, but {s}/zenv.json could not be updated ({t}): rename '{s}' to '{s}' there by hand.",
-            .{ project_dir, err, old_name, new_name },
-        );
-        return error.RecordFailed;
-    };
     change.finish(ctx, project_dir, new_name, new_venv_path);
 }
 
@@ -2924,65 +2882,23 @@ test "rewriteVenvPaths rewrites text files and leaves binaries alone" {
     }
 }
 
-fn updateLocalConfigs(
-    ctx: Ctx,
-    old_name: []const u8,
-    new_name: []const u8,
-    project_dir: []const u8,
-) !void {
-    const io = ctx.io;
-    const allocator = ctx.arena;
-    const config_path = try Io.Dir.path.join(allocator, &.{ project_dir, "zenv.json" });
-
-    output.print(io, "Updating local config: {s}", .{config_path});
-
-    const file = manifest.ZenvJson.read(allocator, io, config_path) catch |err| switch (err) {
-        error.FileNotFound => {
-            output.print(io, "No local config file found, skipping update", .{});
-            return; // No config file, that's fine
-        },
-        error.InvalidFormat => {
-            output.printError(io, "Local config is not a valid JSON object, skipping update", .{});
-            return;
-        },
+fn prepareRename(ctx: Ctx, old_name: []const u8, new_name: []const u8, path: []const u8) !?manifest.Edit {
+    const a = ctx.arena;
+    const file = manifest.ZenvJson.read(a, ctx.io, path) catch |err| switch (err) {
+        error.FileNotFound => return null,
         else => {
-            output.printError(io, "Failed to open config file: {t}", .{err});
-            return err;
+            output.printError(ctx.io, "Cannot rename the environment because {s} could not be read ({t}).", .{ path, err });
+            return error.RecordFailed;
         },
     };
-    const root = file.root;
-
-    const index = root.getIndex(old_name) orelse {
-        output.print(
-            io,
-            "Environment '{s}' not found in local config, skipping update",
-            .{old_name},
-        );
-        return;
-    };
-    if (root.contains(new_name)) {
-        output.printError(
-            io,
-            "Local config already has an entry '{s}'; not updating it",
-            .{new_name},
-        );
-        return;
+    if (file.root.contains(new_name)) {
+        output.printError(ctx.io, "{s} already defines '{s}'. Pick another name.", .{ path, new_name });
+        return error.EnvironmentAlreadyExists;
     }
-
-    output.print(
-        io,
-        "Found environment '{s}' in local config, updating to '{s}'",
-        .{ old_name, new_name },
-    );
-
-    // Rewrite the TOP-LEVEL key only, at its span, so comments and layout stay.
-    // Unlike a search-and-replace, this can never touch a nested key or a
-    // string value that happens to contain the name.
-    const key = (try file.members(allocator))[index].key;
-    try file.write(allocator, io, config_path, .{
+    const index = file.root.getIndex(old_name) orelse return null;
+    const key = (try file.members(a))[index].key;
+    return .{ .path = path, .original = file.content, .updated = try @import("jsonc.zig").apply(a, file.content, .{
         .span = key,
-        .text = try std.json.Stringify.valueAlloc(allocator, new_name, .{}),
-    });
-
-    output.print(io, "Successfully updated local config file", .{});
+        .text = try std.json.Stringify.valueAlloc(a, new_name, .{}),
+    }) };
 }

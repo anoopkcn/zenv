@@ -89,6 +89,7 @@ pub fn report(io: Io, err: anyerror) noreturn {
             "The application ran out of memory. Try freeing up system resources",
             .{},
         ),
+        error.EnvironmentChanged => output.printError(io, "The environment changed while this command was running. Retry the command.", .{}),
         error.InvalidPath => output.printError(io, "Invalid file or directory path", .{}),
         error.HomeDirectoryNotFound => output.printError(
             io,

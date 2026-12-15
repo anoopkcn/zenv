@@ -111,23 +111,16 @@ pub fn load(allocator: Allocator, io: Io, env: *const Environ.Map) !Registry {
     var registry = Registry.init(allocator, io, env);
     errdefer registry.deinit();
 
-    // Read first and only create ZENV_DIR when the registry is missing:
-    // every command loads the registry, so the common path stays a single
-    // file read instead of a mkdir round-trip per invocation.
     const registry_path = try paths.zenvPath(allocator, env, "registry.json");
     defer allocator.free(registry_path);
 
-    // Read the registry file (creating an empty one if it does not exist yet)
     const file_content = Io.Dir.cwd().readFileAlloc(
         io,
         registry_path,
         allocator,
         .limited(10 * 1024 * 1024),
     ) catch |err| {
-        if (err == error.FileNotFound) {
-            try registry.save(); // Creates ZENV_DIR and an empty registry
-            return registry;
-        }
+        if (err == error.FileNotFound) return registry;
         return err;
     };
     defer allocator.free(file_content);
@@ -136,28 +129,9 @@ pub fn load(allocator: Allocator, io: Io, env: *const Environ.Map) !Registry {
     // `allocator`.
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const root = json.parseFromSliceLeaky(
-        json.Value,
-        arena.allocator(),
-        file_content,
-        .{},
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => return error.InvalidRegistryFormat,
-    };
-    if (root != .object) return error.InvalidRegistryFormat;
-    const environments = root.object.get("environments") orelse return registry;
-    if (environments != .array) return error.InvalidRegistryFormat;
-
-    try registry.entries.ensureTotalCapacityPrecise(allocator, environments.array.items.len);
-    for (environments.array.items) |value| {
-        const e = json.parseFromValueLeaky(EntryJson, arena.allocator(), value, .{
-            .ignore_unknown_fields = true,
-        }) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => continue, // not an entry zenv wrote; skip it
-        };
-
+    const entries = try parseEntries(arena.allocator(), file_content);
+    try registry.entries.ensureTotalCapacityPrecise(allocator, entries.len);
+    for (entries) |e| {
         var entry: Entry = .{};
         errdefer entry.deinit(allocator);
         entry.env_name = try allocator.dupe(u8, e.name);
@@ -179,6 +153,30 @@ pub fn load(allocator: Allocator, io: Io, env: *const Environ.Map) !Registry {
         registry.entries.appendAssumeCapacity(entry);
     }
     return registry;
+}
+
+fn parseEntries(a: Allocator, content: []const u8) ![]const EntryJson {
+    const Document = struct { environments: []const EntryJson = &.{} };
+    if (json.parseFromSliceLeaky(Document, a, content, .{ .ignore_unknown_fields = true })) |doc| return doc.environments else |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => {},
+    }
+    const root = json.parseFromSliceLeaky(json.Value, a, content, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidRegistryFormat,
+    };
+    if (root != .object) return error.InvalidRegistryFormat;
+    const entries = root.object.get("environments") orelse return &.{};
+    if (entries != .array) return error.InvalidRegistryFormat;
+    var valid: std.ArrayList(EntryJson) = .empty;
+    for (entries.array.items) |value| {
+        const entry = json.parseFromValueLeaky(EntryJson, a, value, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => continue,
+        };
+        try valid.append(a, entry);
+    }
+    return valid.items;
 }
 
 /// Starts a read-modify-write of registry.json. Takes an exclusive lock on
@@ -297,12 +295,16 @@ fn upsert(
 /// with no dupe-before-mutate. Persists registry.json on success; on save
 /// failure the entry is freed and the error returned (no leak).
 pub fn deregister(self: *Registry, ref: Ref) !Entry {
+    const expected_path = try self.allocator.dupe(u8, self.get(ref).venv_path);
+    defer self.allocator.free(expected_path);
     const id = try self.allocator.dupe(u8, self.entries.items[ref.idx].id);
     defer self.allocator.free(id);
     const lock = try self.beginUpdate();
     defer lock.close(self.io);
 
-    var removed = self.entries.orderedRemove(try self.indexOfId(id));
+    const index = try self.indexOfId(id);
+    if (!std.mem.eql(u8, self.entries.items[index].venv_path, expected_path)) return error.EnvironmentChanged;
+    var removed = self.entries.orderedRemove(index);
     errdefer removed.deinit(self.allocator);
     try self.save();
     return removed;
@@ -623,9 +625,12 @@ pub fn rename(self: *Registry, ref: *Ref, new_name: []const u8) !void {
     if (!paths.isValidEnvName(new_name)) return error.InvalidEnvironmentName;
     const id = try self.allocator.dupe(u8, self.entries.items[ref.idx].id);
     defer self.allocator.free(id);
+    const path = try self.allocator.dupe(u8, self.get(ref.*).venv_path);
+    defer self.allocator.free(path);
     const lock = try self.beginUpdate();
     defer lock.close(self.io);
     ref.* = .{ .idx = try self.indexOfId(id) };
+    if (!std.mem.eql(u8, path, self.get(ref.*).venv_path)) return error.EnvironmentChanged;
     try self.renameAt(ref.*, new_name);
     try self.save();
 }

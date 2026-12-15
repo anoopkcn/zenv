@@ -344,7 +344,7 @@ fn movePath(a: Allocator, value: []const u8, old_dir: []const u8, new_dir: []con
         i = at + 1;
         // Whole paths only: `/p/.zenv/older` and `/x/p/.zenv/old` stay.
         const starts_ok = at == 0 or std.mem.findScalar(u8, ":= ,;\"'", value[at - 1]) != null;
-        const ends_ok = end == value.len or value[end] == '/' or value[end] == ':';
+        const ends_ok = end == value.len or std.mem.findScalar(u8, "/: ,;\"'\t\n", value[end]) != null;
         if (!starts_ok or !ends_ok) continue;
         try out.appendSlice(a, value[from..at]);
         try out.appendSlice(a, new_dir);

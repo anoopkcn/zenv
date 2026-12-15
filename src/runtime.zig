@@ -37,7 +37,23 @@ pub fn lockPath(ctx: Ctx, target: []const u8) !Io.File {
     return Dir.cwd().createFile(ctx.io, lock, .{ .truncate = false, .lock = .exclusive });
 }
 
+pub fn writeManifest(io: Io, path: []const u8, data: []const u8) !void {
+    var buffer: [Dir.max_path_bytes]u8 = undefined;
+    const len = Dir.cwd().realPathFile(io, path, &buffer) catch |err| switch (err) {
+        error.FileNotFound => {
+            if (lexists(io, path)) return error.InvalidPath;
+            return writeFileAtomic(io, path, data, .{});
+        },
+        else => return err,
+    };
+    const dest = buffer[0..len];
+    const stat = try Dir.cwd().statFile(io, dest, .{});
+    if (stat.kind != .file) return error.InvalidPath;
+    return writeFileAtomic(io, dest, data, .{ .permissions = stat.permissions, .preserve = true });
+}
+
 pub const WriteOptions = struct {
+    preserve: bool = false,
     permissions: Io.File.Permissions = .default_file,
 };
 
@@ -53,6 +69,7 @@ pub fn writeFileAtomic(io: Io, path: []const u8, data: []const u8, options: Writ
         .{ .replace = true, .permissions = options.permissions },
     );
     defer file.deinit(io);
+    if (options.preserve) try file.file.setPermissions(io, options.permissions);
     try file.file.writeStreamingAll(io, data);
     try file.file.sync(io);
     try file.replace(io);

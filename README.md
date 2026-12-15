@@ -177,6 +177,8 @@ Give `zenv remove` the same options you gave `zenv add`, such as `--dev`, so tha
 
 You do not need to remember to rebuild. When `zenv.json` or a file it points to has changed, the next `zenv run` or `zenv activate` rebuilds the environment first and then carries on. You can also rebuild at any time with `zenv setup <name>`.
 
+Setup creates the environment directory or uses an empty one. It reuses a nonempty directory only when it recognizes the environment, so two projects cannot share the same destination. Choose a separate `base_dir` for each project if their names overlap. `zenv rm <name>` deletes the whole environment directory. It does not accept `--dry-run`.
+
 ### HPC modules and several machines
 
 List the modules an environment needs under `modules`. zenv loads them when it builds the environment and saves the result, so later activations reuse the saved result and do not call the module system again. If a module fails to load, the build stops and tells you which one. Packages that the modules already provide are not installed a second time.
