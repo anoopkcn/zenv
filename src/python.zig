@@ -10,20 +10,15 @@ const Ctx = runtime.Ctx;
 /// Define Python versions we know work well
 const default_version = "3.10.8";
 
-/// True when `<dir>/bin/python3` exists. Any error other than FileNotFound is
-/// warned about and counts as absent.
+const incomplete = ".zenv.incomplete";
+
 fn hasPython3(allocator: Allocator, io: Io, dir: []const u8) !bool {
+    const marker = try Io.Dir.path.join(allocator, &.{ dir, incomplete });
+    defer allocator.free(marker);
+    if (runtime.lexists(io, marker)) return false;
     const python_bin = try Io.Dir.path.join(allocator, &.{ dir, "bin", "python3" });
     defer allocator.free(python_bin);
-    Io.Dir.cwd().access(io, python_bin, .{}) catch |err| {
-        if (err != error.FileNotFound) output.printWarning(
-            io,
-            "Error checking Python executable: {t}",
-            .{err},
-        );
-        return false;
-    };
-    return true;
+    return @import("envspec.zig").isExecutableFile(io, python_bin);
 }
 
 fn isValidVersion(version: []const u8) bool {
@@ -123,14 +118,7 @@ pub fn pin(ctx: Ctx, version: []const u8) !void {
     const zenv_dir = try paths.getZenvDir(ctx.arena, ctx.env);
     const cwd = Io.Dir.cwd();
     try cwd.createDirPath(ctx.io, zenv_dir);
-    try cwd.writeFile(
-        ctx.io,
-        .{
-            .sub_path = try Io.Dir.path.join(ctx.arena, &.{ zenv_dir, "default-python" }),
-            .data = python_path,
-        },
-    );
-
+    try runtime.writeFileAtomic(ctx.io, try Io.Dir.path.join(ctx.arena, &.{ zenv_dir, "default-python" }), python_path, .{});
     output.print(ctx.io, "Set Python {s} as the default version", .{version});
     output.print(
         ctx.io,
@@ -174,7 +162,7 @@ pub fn pinnedPath(ctx: Ctx) !?[]const u8 {
         },
     };
     const trimmed = std.mem.trim(u8, content, "\n\r\t ");
-    return if (trimmed.len > 0) trimmed else null;
+    return if (trimmed.len > 0 and try hasPython3(ctx.arena, ctx.io, trimmed)) trimmed else null;
 }
 
 /// What the gzip trailer records about the uncompressed data.
@@ -458,6 +446,8 @@ pub fn install(ctx: Ctx, version: ?[]const u8, configure_opts: []const []const u
     );
 
     // Check if this version is already installed
+    const lock = try runtime.lockPath(ctx, install_dir);
+    defer lock.close(io);
     if (try hasPython3(a, io, install_dir)) {
         output.print(
             io,
@@ -513,7 +503,13 @@ pub fn install(ctx: Ctx, version: ?[]const u8, configure_opts: []const []const u
         ctx.getEnv("ZENV_PYTHON_CONFIGURE_OPTS"),
         configure_opts,
     );
+    const marker = try Io.Dir.path.join(a, &.{ install_dir, incomplete });
+    try cwd.createDirPath(io, install_dir);
+    try runtime.writeFileAtomic(io, marker, "", .{});
     try buildPython(ctx, build_dir, install_dir, configure_argv);
+    const exe = try Io.Dir.path.join(a, &.{ install_dir, "bin", "python3" });
+    if (!@import("envspec.zig").isExecutableFile(io, exe)) return error.MissingPythonExecutable;
+    try cwd.deleteFile(io, marker);
 
     output.print(io, "Python {s} has been successfully installed!", .{python_version});
     output.print(io, "Installation path: {s}", .{install_dir});
@@ -609,7 +605,11 @@ test "hasPython3 checks for bin/python3" {
     try cwd.createDirPath(io, dir ++ "/bin");
     try testing.expect(!try hasPython3(a, io, dir));
     try cwd.writeFile(io, .{ .sub_path = dir ++ "/bin/python3", .data = "" });
+    try testing.expect(!try hasPython3(a, io, dir));
+    try cwd.setFilePermissions(io, dir ++ "/bin/python3", .executable_file, .{});
     try testing.expect(try hasPython3(a, io, dir));
+    try cwd.writeFile(io, .{ .sub_path = dir ++ "/" ++ incomplete, .data = "" });
+    try testing.expect(!try hasPython3(a, io, dir));
 }
 
 test "installedVersions lists installs with bin/python3, newest first" {
@@ -625,7 +625,7 @@ test "installedVersions lists installs with bin/python3, newest first" {
         try cwd.createDirPath(io, try a.print(zdir ++ "/python/{s}/bin", .{v}));
         try cwd.writeFile(
             io,
-            .{ .sub_path = try a.print(zdir ++ "/python/{s}/bin/python3", .{v}), .data = "" },
+            .{ .sub_path = try a.print(zdir ++ "/python/{s}/bin/python3", .{v}), .data = "", .flags = .{ .permissions = .executable_file } },
         );
     }
     try cwd.createDirPath(io, zdir ++ "/python/broken"); // no bin/python3

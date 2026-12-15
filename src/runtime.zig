@@ -26,6 +26,17 @@ pub const Ctx = struct {
     }
 };
 
+pub fn lockPath(ctx: Ctx, target: []const u8) !Io.File {
+    const paths = @import("paths.zig");
+    const dir = try paths.zenvPath(ctx.arena, ctx.env, "locks");
+    const key = try paths.canonical(ctx.arena, ctx.io, target);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(key, &digest, .{});
+    const lock = try Dir.path.join(ctx.arena, &.{ dir, &std.fmt.bytesToHex(digest, .lower) });
+    try Dir.cwd().createDirPath(ctx.io, dir);
+    return Dir.cwd().createFile(ctx.io, lock, .{ .truncate = false, .lock = .exclusive });
+}
+
 pub const WriteOptions = struct {
     permissions: Io.File.Permissions = .default_file,
 };

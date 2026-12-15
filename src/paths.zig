@@ -105,21 +105,31 @@ pub fn envDirOverlap(
     const zenv = try canonical(allocator, io, zenv_dir);
     if (within(zenv, env)) return .zenv_dir;
     if (std.mem.eql(u8, path.dirname(env) orelse env, zenv)) return .zenv_dir;
-    if (within(env, try path.join(allocator, &.{ zenv, "python" }))) return .zenv_dir;
+    for ([_][]const u8{ "python", "locks" }) |sub| {
+        if (within(env, try path.join(allocator, &.{ zenv, sub }))) return .zenv_dir;
+    }
     return null;
 }
 
 /// `p` made absolute and normalized, with its longest existing prefix
 /// replaced by that prefix's realpath.
-fn canonical(allocator: Allocator, io: Io, p: []const u8) ![]const u8 {
-    const abs = try path.resolveAlloc(allocator, &.{p});
+pub fn canonical(allocator: Allocator, io: Io, p: []const u8) ![]const u8 {
+    const abs = if (path.isAbsolute(p)) p else try path.join(allocator, &.{ try std.process.currentPathAlloc(io, allocator), p });
     var head: []const u8 = abs;
     while (true) {
-        if (Io.Dir.cwd().realPathFileAlloc(io, head, allocator)) |real| {
-            const rest = std.mem.trimStart(u8, abs[head.len..], "/");
-            return if (rest.len == 0) real else path.join(allocator, &.{ real, rest });
-        } else |_| {}
-        head = path.dirname(head) orelse return abs;
+        const real = Io.Dir.cwd().realPathFileAlloc(io, head, allocator) catch |err| switch (err) {
+            error.FileNotFound => {
+                if (@import("runtime.zig").lexists(io, head)) return error.InvalidPath;
+                head = path.dirname(head) orelse return err;
+                continue;
+            },
+            else => return err,
+        };
+        const rest = std.mem.trimStart(u8, abs[head.len..], "/");
+        if (rest.len == 0) return real;
+        var components = std.mem.tokenizeScalar(u8, rest, '/');
+        while (components.next()) |part| if (std.mem.eql(u8, part, "..")) return error.InvalidPath;
+        return path.resolve(allocator, &.{ real, rest });
     }
 }
 
