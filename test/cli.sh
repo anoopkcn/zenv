@@ -104,12 +104,15 @@ script=$("$zenv" activate one)
     deactivate
     test -z "${PATH+x}"
 )
+keeps='source "$1"; PATH="${2%%:*}:/front:$PATH:/back"; LIST="$LIST:more"; deactivate; test "$PATH" = "/front:$2:/back"; test "$LIST" = there:more'
+LIST=there bash -eu -c "$keeps" bash "$script" "$PATH"
 if command -v zsh >/dev/null; then
     (
         export LIST=there
         source "$script"
         zsh -efc 'source "$1"; test "$LIST" = here:there; deactivate; test "$LIST" = there; test -z "${ZENV_ENV_DIR+x}"' zsh "$script"
     )
+    LIST=there zsh -efc "$keeps" zsh "$script" "$PATH"
 fi
 if command -v tcsh >/dev/null; then
     printf 'source "%s"\nprintenv LIST\ndeactivate\nprintenv MARK\nprintenv LIST\n' "$envdir/activate.csh" >check.csh

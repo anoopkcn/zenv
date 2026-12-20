@@ -103,6 +103,9 @@ const topics = [_]Topic{
         \\                             fish:     source (zenv activate <name|id|.> --shell=fish)
         \\                             'deactivate' then restores what activation set; activating
         \\                             another environment deactivates this one first.
+        \\                             In bash and zsh, 'deactivate' keeps the entries you added to
+        \\                             PATH and other path lists while the environment was active.
+        \\                             In csh and fish it restores the saved values and drops them.
         \\                             --auto [dir]: for the cd hook; like '.', but from dir:
         \\                             source "$(zenv activate --auto .)"
         \\                             Uses the nearest zenv.json at or above dir (default: .);

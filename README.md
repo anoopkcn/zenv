@@ -146,6 +146,8 @@ eval "$(zenv hook bash)"    # at the end of ~/.bashrc
 
 The hook only activates environments that you have built yourself with `zenv setup`. A `zenv.json` in a repository you just cloned does nothing until you set it up.
 
+When an environment is deactivated in bash or zsh, zenv takes the environment's own entries out of `PATH` and keeps the ones you added while it was active. This includes entries that your startup file adds below the hook line. The same holds for the other path lists an environment extends, such as `LD_LIBRARY_PATH`. In csh and fish, `deactivate` restores the values saved at activation, so entries added in between are dropped.
+
 ### Add and remove packages
 
 `zenv add` installs a package and writes it into your `requirements.txt`, `pyproject.toml` or `zenv.json`. Because the package is written down, it is still there the next time the environment is built.
